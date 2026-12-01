@@ -4,6 +4,7 @@ import { createProxyMiddleware } from 'http-proxy-middleware';
 import { randomBytes, randomUUID } from 'crypto';
 import path from 'node:path';
 import fs from 'node:fs';
+import { STATUS_CODES } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -32,8 +33,11 @@ import {
   buildKeyStatus,
   buildMonitoringSnapshot,
   createMonitoringState,
+  maskSecret,
   runMonitoringProbe
 } from './monitoring.js';
+import { defaultProviderHealth, describeProviderFailure } from './providerHealth.js';
+import { getAllProviderProfiles, getProviderProfile } from './providerProfiles.js';
 import { supabaseEnabled, backupMonitorHistory } from './supabaseStore.js';
 import {
   executeSmartFetch,
@@ -591,19 +595,19 @@ function getSearch2ApiBaseUrl(endpoint) {
   }
 }
 
-async function fetchTextWithTimeout(url, { timeoutMs = 8000, headers } = {}) {
+async function fetchStatusWithTimeout(url, { timeoutMs = 8000, headers } = {}) {
   const timeout = createTimeoutSignal(timeoutMs);
   try {
     const response = await fetch(url, {
       headers,
       signal: timeout.signal
     });
-    const text = await response.text();
+    await response.body?.cancel().catch(() => {});
     return {
       ok: response.ok,
       status: response.status,
-      statusText: response.statusText,
-      text: text.slice(0, 1600)
+      statusText: STATUS_CODES[response.status] || '',
+      text: ''
     };
   } finally {
     timeout.clear();
@@ -1834,7 +1838,7 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
         } catch (error) {
           monitoring?.record('tavily', {
             status: isNotConfiguredErrorMessage(error) ? 'paused' : 'down',
-            message: error instanceof Error ? error.message : String(error),
+            error,
             source: 'mcp-tool'
           });
           return buildErrorResponse({ query: parsed.url, error });
@@ -1893,7 +1897,9 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
       strategy: z.enum(SMART_STRATEGY_IDS).describe('搜索档位预设，缺省时保持现状默认（等价 fast）；fast=轻量多源、deep=多源+抓正文、url_fetch=偏向 URL 提取、news_time=偏新闻近一周、it_docs=偏技术文档。显式 limit/deep/summarize 优先于档位').optional(),
       limit: z.number().int().min(1).max(20).describe('每个搜索源最多采用的结果数量，默认 5；调大可拿到更广信源（类似 extra_sources），20 接近上限。显式给出时覆盖档位预设').optional(),
       deep: z.boolean().describe('是否抓取前 2 个候选网页正文，默认 false 以节省额度。显式给出时覆盖档位预设').optional(),
-      summarize: z.boolean().describe('是否交给 Grok 汇总，默认 true；Grok 失败时仍返回证据。显式给出时覆盖档位预设').optional(),
+      // SmartSearch v2 契约 §4：兼容布尔的同时接受 'true'/'false'/'auto' 字符串（auto=按问题
+      // 与证据量自动决定是否汇总）。扁平 union 不用嵌套 schema，老客户端传 boolean 不受影响。
+      summarize: z.union([z.boolean(), z.enum(['true', 'false', 'auto'])]).describe('是否交给 Grok 汇总，默认 true；可传布尔或 "true"/"false"/"auto"（auto=自动判断）。Grok 失败时仍返回证据。显式给出时覆盖档位预设').optional(),
       timeoutMs: z.number().int().min(5000).max(120000).describe('请求超时毫秒数').optional()
     };
     const smartResearchSchema = z.object(smartResearchShape);
@@ -2056,6 +2062,134 @@ function registerResources(server, config) {
       ]
     })
   );
+}
+
+// 统一渠道视图（SmartSearch v2 契约 §4）：把 8 个渠道的画像、实时状态、冷却状态、
+// 当前配置地址/模型与**脱敏后**的密钥行合并成一份，让新版 Admin UI 一张卡片直管单个渠道。
+// 红线：secrets 只输出 buildKeyStatus 的 masked 形式或长度摘要，绝不回显明文；
+// configValues 只含非机密的 URL/模型/开关（与 /api/admin/config 既有暴露面一致，不扩大）。
+function buildProvidersAdminPayload(config, monitoring) {
+  const snapshot = buildMonitoringSnapshot(config, monitoring);
+  const keyRowsById = new Map((snapshot.keyStatus || []).map((row) => [row.id, row]));
+  const fusion = getFusionPublicConfig(config);
+  const serper = getSerperPublicConfig(config);
+  const exa = getExaPublicConfig(config);
+
+  const pickKeyRows = (ids) => ids
+    .map((keyId) => keyRowsById.get(keyId))
+    .filter(Boolean)
+    .map((row) => ({
+      id: row.id,
+      label: row.label,
+      configured: row.configured,
+      masked: row.masked,
+      source: row.source
+    }));
+
+  // Perplexity 的凭据不进 buildKeyStatus（cookie 池在 env-only 的 PERPLEXITY_TOKEN_CONFIG），
+  // 这里手工造两行脱敏状态：cookie 只报长度，访问 Key 走统一 maskSecret。
+  const perplexitySecretRows = () => {
+    const tokenConfig = process.env.PERPLEXITY_TOKEN_CONFIG || '';
+    const poolKey = config.perplexityApiKey || '';
+    return [
+      {
+        id: 'perplexityTokenConfig',
+        label: 'Perplexity 账号 Cookie 池',
+        configured: Boolean(tokenConfig),
+        masked: tokenConfig ? `cookies=****; len ${tokenConfig.length}` : '',
+        source: tokenConfig ? 'PERPLEXITY_TOKEN_CONFIG' : 'missing'
+      },
+      {
+        id: 'perplexityApiKey',
+        label: 'Perplexity 池访问 Key',
+        configured: Boolean(poolKey),
+        masked: poolKey ? maskSecret(poolKey) : '',
+        source: poolKey ? (process.env.PERPLEXITY_API_KEY ? 'PERPLEXITY_API_KEY' : 'runtime') : 'missing'
+      }
+    ];
+  };
+
+  const configValuesFor = (id) => {
+    if (id === 'libresearch') {
+      return { url: config.searchEndpoint || '', model: '' };
+    }
+    if (id === 'search2api') {
+      return {
+        url: config.searchShChatEndpoint || '',
+        model: '',
+        extra: {
+          baseUrl: getSearch2ApiBaseUrl(config.searchShChatEndpoint),
+          projectUrl: config.searchShProjectUrl || ''
+        }
+      };
+    }
+    if (id === 'grok') {
+      return { url: fusion.grokApiUrl || '', model: fusion.grokModel || '' };
+    }
+    if (id === 'tavily') {
+      return {
+        url: fusion.tavilyApiUrl || '',
+        model: '',
+        extra: {
+          enabled: fusion.tavilyEnabled,
+          provider: fusion.tavilyProvider,
+          mcpUrl: fusion.tavilyMcpUrl || ''
+        }
+      };
+    }
+    if (id === 'firecrawl') {
+      return { url: fusion.firecrawlApiUrl || '', model: '' };
+    }
+    if (id === 'perplexity') {
+      let url = '';
+      try {
+        const endpoint = new URL(config.perplexityApiUrl);
+        if (endpoint.protocol === 'https:' || endpoint.protocol === 'http:') url = endpoint.origin;
+      } catch {
+        // Missing or invalid endpoint: keep the compatibility field empty.
+      }
+      return { url, model: config.perplexityModel || '' };
+    }
+    if (id === 'serper') {
+      return { url: serper.serperApiUrl || '', model: '', extra: { enabled: serper.serperEnabled } };
+    }
+    if (id === 'exa') {
+      return { url: exa.exaApiUrl || '', model: '', extra: { enabled: exa.exaEnabled } };
+    }
+    return { url: '', model: '' };
+  };
+
+  const secretsFor = (id) => {
+    if (id === 'perplexity') return perplexitySecretRows();
+    const profile = getProviderProfile(id);
+    return pickKeyRows(profile?.fields?.secretKeys || []);
+  };
+
+  const providers = snapshot.services.map((service) => ({
+    id: service.id,
+    name: service.name,
+    profile: getProviderProfile(service.id),
+    configured: service.configured,
+    status: service.status,
+    statusLabel: service.statusLabel,
+    message: service.message,
+    responseTimeMs: service.responseTimeMs,
+    checkedAt: service.checkedAt,
+    source: service.source,
+    uptime24h: service.uptime24h,
+    inCooldown: service.inCooldown,
+    cooldown: service.cooldown,
+    errorType: service.errorType,
+    configValues: configValuesFor(service.id),
+    secrets: secretsFor(service.id)
+  }));
+
+  return {
+    ok: true,
+    count: providers.length,
+    ids: getAllProviderProfiles().map((profile) => profile.id),
+    providers
+  };
 }
 
 export function createApp(userConfig = {}) {
@@ -2454,7 +2588,13 @@ export function createApp(userConfig = {}) {
   }));
 
   app.get('/api/admin/config', auth.requireAdmin, (_req, res) => {
-    res.json(publicConfig());
+    res.json({
+      ...publicConfig(),
+      persistence: {
+        supabaseBackupEnabled: supabaseEnabled(),
+        hfSecretSyncReady: Boolean(process.env.HF_WRITE_TOKEN && resolveHfSpaceId(config))
+      }
+    });
   });
 
   app.get('/api/admin/logs', auth.requireAdmin, asyncHandler(async (req, res) => {
@@ -2479,6 +2619,8 @@ export function createApp(userConfig = {}) {
   // Admin-locked, same gate as the rest of /api/admin/*. Powers the 👁 reveal in the
   // key center; values are never written to logs.
   app.get('/api/admin/keys/reveal', auth.requireAdmin, (_req, res) => {
+    // 明文密钥响应：禁止任何中间缓存/浏览器缓存落盘。
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, values: buildKeyReveal(config) });
   });
 
@@ -2551,6 +2693,8 @@ export function createApp(userConfig = {}) {
       mcpAuthToken: config.mcpAuthToken
     });
     await persistConfig();
+    // 密钥中心保存成功后清掉全部渠道冷却：钥匙/地址已变，粘性负缓存不该再把新配置挡在门外。
+    defaultProviderHealth.clearCooldown();
 
     const hfSync = {
       requested: false,
@@ -2626,6 +2770,8 @@ export function createApp(userConfig = {}) {
   // env vars and HF never echoes them back; this lets the owner read the live values.
   // Protected by auth.requireAdmin (same gate as the rest of /api/admin/*).
   app.get('/api/admin/env-reveal', auth.requireAdmin, (_req, res) => {
+    // 明文 env 响应：禁止任何中间缓存/浏览器缓存落盘。
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, env: { ...process.env } });
   });
 
@@ -2669,6 +2815,38 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     const snapshot = await runMonitoringProbe({ config, monitor: monitoring, force });
     res.json(snapshot);
   }));
+
+  // 统一渠道管理视图（admin-only）：8 渠道的画像 + 状态 + 冷却 + 配置地址/模型 + 脱敏密钥，
+  // 一张卡片直管一个渠道。含脱敏密钥行，禁止缓存。
+  app.get('/api/admin/providers', auth.requireAdmin, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildProvidersAdminPayload(config, monitoring));
+  });
+
+  // 手动立即解除某个渠道冷却（admin-only）：清完返回该渠道最新统一状态。
+  app.post('/api/admin/providers/:id/reset-cooldown', auth.requireAdmin, (req, res) => {
+    const id = String(req.params.id || '');
+    if (!getProviderProfile(id)) {
+      res.status(404).json({
+        error: {
+          code: 'UNKNOWN_PROVIDER',
+          message: `未知渠道：${id}（可选：${getAllProviderProfiles().map((profile) => profile.id).join(', ')}）`
+        }
+      });
+      return;
+    }
+    defaultProviderHealth.clearCooldown(id);
+    logEvent('info', 'providers', 'Provider cooldown manually reset', { provider: id });
+    const payload = buildProvidersAdminPayload(config, monitoring);
+    const provider = payload.providers.find((item) => item.id === id) || null;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      id,
+      cooldown: provider?.cooldown ?? null,
+      provider
+    });
+  });
 
   app.put('/api/admin/config', auth.requireAdmin, asyncHandler(async (req, res) => {
     const next = await adminConfigUpdateSchema.parseAsync(req.body ?? {});
@@ -2749,6 +2927,8 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     }
 
     await persistConfig();
+    // 配置保存成功后清掉全部渠道冷却：新配置应立刻能被真实调用验证，不被旧失败记录粘住。
+    defaultProviderHealth.clearCooldown();
     const hfSyncRequested = Boolean(next.syncGrokHfSecrets || next.grokHfToken);
     const hfSync = {
       requested: hfSyncRequested,
@@ -2973,6 +3153,8 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
+      // 手动测试成功 = 渠道已恢复健康，立即解除冷却。
+      defaultProviderHealth.clearCooldown('libresearch');
       res.json({
         ok: true,
         params,
@@ -2983,7 +3165,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     } catch (error) {
       monitoring.record('libresearch', {
         ok: false,
-        message: error instanceof Error ? error.message : String(error),
+        error,
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
@@ -3083,6 +3265,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
+      defaultProviderHealth.clearCooldown('search2api');
       res.json({
         ok: true,
         model: body.model,
@@ -3096,7 +3279,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
 
     monitoring.record('search2api', {
       ok: false,
-      message: result.error?.message || 'Search-2api 测试失败',
+      message: 'Search-2api 测试失败',
       responseTimeMs: Date.now() - startedAt,
       source: 'admin-test'
     });
@@ -3155,7 +3338,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
       result.ok = false;
       result.upstream = {
         ok: false,
-        message: error instanceof Error ? error.message : String(error)
+        message: describeProviderFailure(error)
       };
     }
 
@@ -3173,8 +3356,8 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     const modelsUrl = `${baseUrl}/v1/models`;
     try {
       const [rootCheck, modelsCheck] = await Promise.all([
-        fetchTextWithTimeout(rootUrl, { timeoutMs: 8000 }),
-        fetchTextWithTimeout(modelsUrl, { timeoutMs: 8000, headers: authHeaders })
+        fetchStatusWithTimeout(rootUrl, { timeoutMs: 8000 }),
+        fetchStatusWithTimeout(modelsUrl, { timeoutMs: 8000, headers: authHeaders })
       ]);
       result.runtime = {
         ok: rootCheck.ok || modelsCheck.ok,
@@ -3189,10 +3372,14 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
       result.ok = false;
       result.runtime = {
         ok: false,
-        message: error instanceof Error ? error.message : String(error)
+        message: describeProviderFailure(error)
       };
     }
 
+    // /v1/models 探针通过视为 Search-2api 连通性确认，解除其冷却。
+    if (result.runtime?.models?.ok === true) {
+      defaultProviderHealth.clearCooldown('search2api');
+    }
     res.json(result);
   }));
 
@@ -3214,11 +3401,12 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
+      defaultProviderHealth.clearCooldown('grok');
       res.json({ ok: true, ...result });
     } catch (error) {
       monitoring.record('grok', {
         ok: false,
-        message: error instanceof Error ? error.message : String(error),
+        error,
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
@@ -3247,6 +3435,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
+      defaultProviderHealth.clearCooldown('tavily');
       res.json({
         ok: true,
         provider: result.provider,
@@ -3256,7 +3445,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     } catch (error) {
       monitoring.record('tavily', {
         ok: false,
-        message: error instanceof Error ? error.message : String(error),
+        error,
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
@@ -3285,6 +3474,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
+      defaultProviderHealth.clearCooldown('tavily');
       res.json({
         ok: true,
         provider: result.provider,
@@ -3294,7 +3484,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     } catch (error) {
       monitoring.record('tavily', {
         ok: false,
-        message: error instanceof Error ? error.message : String(error),
+        error,
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
@@ -3323,6 +3513,8 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
+      // 与实际承载抓取的渠道一致：谁出的力就解谁的冷却。
+      defaultProviderHealth.clearCooldown(result.provider === 'firecrawl' ? 'firecrawl' : 'tavily');
       res.json({
         ok: true,
         provider: result.provider,
@@ -3332,7 +3524,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     } catch (error) {
       monitoring.record('tavily', {
         ok: false,
-        message: error instanceof Error ? error.message : String(error),
+        error,
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
@@ -3361,6 +3553,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
+      defaultProviderHealth.clearCooldown('firecrawl');
       res.json({
         ok: true,
         provider: result.provider,
@@ -3370,7 +3563,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     } catch (error) {
       monitoring.record('firecrawl', {
         ok: false,
-        message: error instanceof Error ? error.message : String(error),
+        error,
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
@@ -3395,11 +3588,12 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
+      defaultProviderHealth.clearCooldown('tavily');
       res.json({ ok: true, ...result });
     } catch (error) {
       monitoring.record('tavily', {
         ok: false,
-        message: error instanceof Error ? error.message : String(error),
+        error,
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
@@ -3504,6 +3698,8 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         hotTimeout.clear();
       }
     }
+    // cookie 已更新（无论 HF 写回是否成功，本进程 pool 已热更），解除 perplexity 冷却。
+    defaultProviderHealth.clearCooldown('perplexity');
     logEvent('info', 'perplexity', 'token auto-synced via userscript', { id, hfWritten, hotReloaded });
     res.json({
       ok: true, id, hfWritten, hotReloaded,
@@ -3607,6 +3803,8 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     let hotReloaded = false;
     if (ok) {
       process.env.PERPLEXITY_TOKEN_CONFIG = raw.trim();
+      // 新 cookie 已生效，旧的 perplexity 冷却（登录失效负缓存）应立即解除。
+      defaultProviderHealth.clearCooldown('perplexity');
       const pplxBase = (config.perplexityApiUrl || '').replace(/\/v1\/?$/, '').replace(/\/+$/, '');
       const pplxAdminToken = process.env.PPLX_ADMIN_TOKEN || '';
       if (pplxBase && pplxAdminToken) {
@@ -3705,11 +3903,12 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         responseTimeMs: elapsed,
         source: 'admin-test'
       });
+      defaultProviderHealth.clearCooldown('perplexity');
       res.json({ ok: true, model, snippet, elapsed });
     } catch (error) {
       monitoring.record('perplexity', {
         ok: false,
-        message: error instanceof Error ? error.message : String(error),
+        error,
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
@@ -3744,6 +3943,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         responseTimeMs: elapsed,
         source: 'admin-test'
       });
+      defaultProviderHealth.clearCooldown('serper');
       res.json({
         ok: true,
         answer: result.answer,
@@ -3755,7 +3955,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     } catch (error) {
       monitoring.record('serper', {
         ok: false,
-        message: error instanceof Error ? error.message : String(error),
+        error,
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
@@ -3788,6 +3988,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         responseTimeMs: elapsed,
         source: 'admin-test'
       });
+      defaultProviderHealth.clearCooldown('exa');
       res.json({
         ok: true,
         costDollars: result.costDollars,
@@ -3798,7 +3999,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     } catch (error) {
       monitoring.record('exa', {
         ok: false,
-        message: error instanceof Error ? error.message : String(error),
+        error,
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
@@ -4137,7 +4338,17 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
   });
 
   app.get('/health', (_req, res) => {
-    res.json({ status: 'ok' });
+    const sha = (value, fallback) => /^[a-f0-9]{40}$/i.test(value ?? '') ? value.toLowerCase() : fallback;
+    const gitSha = sha(process.env.APP_GIT_SHA, 'dev');
+    const icloudHmeSha = sha(process.env.ICLOUD_HME_SHA, 'unknown');
+    const timestamp = process.env.APP_BUILT_AT ?? '';
+    const builtAt = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(timestamp) ? timestamp : 'unknown';
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ status: 'ok', build: {
+      gitSha, gitShortSha: gitSha.length === 40 ? gitSha.slice(0, 7) : gitSha,
+      icloudHmeSha, icloudHmeShortSha: icloudHmeSha.length === 40 ? icloudHmeSha.slice(0, 7) : icloudHmeSha,
+      builtAt
+    } });
   });
 
   app.get('/status', (_req, res) => {

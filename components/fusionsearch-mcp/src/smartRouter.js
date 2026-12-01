@@ -3,10 +3,11 @@ import {
   executeFirecrawlFetch,
   executeGrokWebSearch,
   executeTavilyExtractOnly,
-  executeTavilySearchOnly
+  executeTavilySearchOnly,
+  getFusionPublicConfig
 } from './fusionClients.js';
-import { executeSerperSearch } from './serperClient.js';
-import { executeExaSearch } from './exaClient.js';
+import { executeSerperSearch, getSerperPublicConfig } from './serperClient.js';
+import { executeExaSearch, getExaPublicConfig } from './exaClient.js';
 import {
   buildEvidencePipeline,
   buildFetchSynthesisPrompt,
@@ -15,12 +16,61 @@ import {
 } from './fusionOrchestrator.js';
 import { mergeSources } from './sourceCache.js';
 import { resolveSmartStrategy } from './smartStrategies.js';
+import {
+  classifyProviderError,
+  computeProviderFingerprint,
+  defaultProviderHealth,
+  describeProviderFailure
+} from './providerHealth.js';
 
 const DEFAULT_TIMEOUT_MS = 45_000;
 // Grok 总结/汇总的独立短超时：Grok 中转挂/慢时，到点就降级返回抓取原文/证据，别用满整个
 // timeoutMs 干等——那会撞爆 MCP 客户端 ~60s 硬超时，连已抓到的降级内容都拿不到。
 const GROK_SUMMARY_TIMEOUT_MS = 30_000;
 const MAX_CONTENT_FOR_GROK = 12_000;
+export const FAST_CUTOFF_MS = 15_000;
+const FAST_INDEX_PROVIDER_IDS = Object.freeze(['libresearch', 'serper', 'exa', 'tavily']);
+
+export function assessModelAnswerQuality(text) {
+  const value = String(text || '').trim();
+  const hasEvidenceSignal = /https?:\/\/|\d|`{1,3}|```/u.test(value);
+
+  if (!value) {
+    return { ok: false, quality: 'suspect', reason: 'empty_answer' };
+  }
+
+  if (
+    value.length < 400 &&
+    /sign up and repeat your request|please sign in|log in to continue|create an account to continue/iu.test(value)
+  ) {
+    return { ok: false, quality: 'auth_wall', reason: 'auth_wall_or_login_required' };
+  }
+
+  if (
+    /^(i'?m sorry|i cannot|as an ai|很抱歉，我无法|作为人工智能)/iu.test(value) &&
+    !hasEvidenceSignal
+  ) {
+    return { ok: false, quality: 'suspect', reason: 'refusal_or_empty_boilerplate' };
+  }
+
+  const hasEntity = /\b[A-Z][a-z]{2,}\b/u.test(value);
+  if (weightedTextLength(value) < 40 && !hasEvidenceSignal && !hasEntity) {
+    return { ok: false, quality: 'suspect', reason: 'ultra_short_without_fact_density' };
+  }
+
+  return { ok: true, quality: 'ok', reason: '' };
+}
+
+export function shouldAutoSummarize({ query = '', pipeline = null, attempts = [] } = {}) {
+  const successfulProviders = new Set(
+    (Array.isArray(attempts) ? attempts : [])
+      .filter((attempt) => attempt?.status === 'up' && attempt?.provider && attempt.provider !== 'grok')
+      .map((attempt) => attempt.provider)
+  );
+  const itemCount = Array.isArray(pipeline?.items) ? pipeline.items.length : 0;
+  if (successfulProviders.size < 2 || itemCount < 5) return false;
+  return looksLikeQuestionOrComparison(query) || weightedTextLength(query) > 12;
+}
 
 export function isLikelyUrl(value = '') {
   return Boolean(normalizeUrl(value));
@@ -68,15 +118,11 @@ export async function executeSmartFetch({
       return true;
     } catch (error) {
       const status = isNotConfiguredError(error) ? 'paused' : 'down';
-      attempts.push({
-        provider: providerId,
-        status,
-        message: error instanceof Error ? error.message : String(error),
-        responseTimeMs: Date.now() - startedAt
-      });
+      const message = describeProviderFailure(error);
+      attempts.push({ provider: providerId, status, message, responseTimeMs: Date.now() - startedAt });
       recordMonitor(monitor, providerId, {
         status,
-        message: error instanceof Error ? error.message : String(error),
+        message,
         responseTimeMs: Date.now() - startedAt,
         source: 'smart_fetch'
       });
@@ -130,15 +176,12 @@ export async function executeSmartFetch({
         source: 'smart_fetch'
       });
     } catch (error) {
-      attempts.push({
-        provider: 'grok',
-        status: isNotConfiguredError(error) ? 'paused' : 'down',
-        message: error instanceof Error ? error.message : String(error),
-        responseTimeMs: Date.now() - startedAt
-      });
+      const status = isNotConfiguredError(error) ? 'paused' : 'down';
+      const message = describeProviderFailure(error);
+      attempts.push({ provider: 'grok', status, message, responseTimeMs: Date.now() - startedAt });
       recordMonitor(monitor, 'grok', {
-        status: isNotConfiguredError(error) ? 'paused' : 'down',
-        message: error instanceof Error ? error.message : String(error),
+        status,
+        message,
         responseTimeMs: Date.now() - startedAt,
         source: 'smart_fetch'
       });
@@ -168,6 +211,8 @@ export async function executeSmartResearch({
   summarize,
   strategy,
   timeoutMs = 60_000,
+  cutoffMs = FAST_CUTOFF_MS,
+  healthStore = defaultProviderHealth,
   monitor
 }) {
   const normalizedInput = String(input || question || '').trim();
@@ -180,7 +225,10 @@ export async function executeSmartResearch({
   const resolvedStrategy = strategy ? resolveSmartStrategy(strategy) : null;
   const effectiveLimit = limit ?? resolvedStrategy?.limit ?? 5;
   const effectiveDeep = deep ?? resolvedStrategy?.deep ?? false;
-  const effectiveSummarize = summarize ?? resolvedStrategy?.summarize ?? true;
+  const requestedSummarize = summarize ?? resolvedStrategy?.summarize ?? true;
+  const summarizeMode = normalizeSummarizeMode(requestedSummarize);
+  let effectiveSummarize = summarizeMode.enabled;
+  let summarySkippedReason = '';
   const strategyOverrides = resolvedStrategy?.searchOverrides || {};
 
   const url = normalizeUrl(normalizedInput);
@@ -201,63 +249,284 @@ export async function executeSmartResearch({
   const evidenceBlocks = [];
   const sourceGroups = [];
 
-  const run = async (providerId, label, fn) => {
-    const startedAt = Date.now();
+  const effectiveCutoffMs = Number.isFinite(Number(cutoffMs)) && Number(cutoffMs) >= 0
+    ? Number(cutoffMs)
+    : FAST_CUTOFF_MS;
+
+  const fingerprintFor = (providerId) => {
     try {
-      const value = await fn();
+      return computeProviderFingerprint(providerId, config);
+    } catch {
+      return '';
+    }
+  };
+  const readCooldown = (providerId) => {
+    const fingerprint = fingerprintFor(providerId);
+    try {
+      return {
+        fingerprint,
+        state: healthStore?.getCooldown?.(providerId, fingerprint) || { inCooldown: false }
+      };
+    } catch {
+      return { fingerprint, state: { inCooldown: false } };
+    }
+  };
+
+  const finalizeOutcome = (providerId, label, outcome, fingerprint) => {
+    const responseTimeMs = outcome.durationMs;
+    if (outcome.ok) {
       attempts.push({
         provider: providerId,
         status: 'up',
         message: `${label} 成功`,
-        responseTimeMs: Date.now() - startedAt
+        responseTimeMs
       });
       recordMonitor(monitor, providerId, {
         ok: true,
         message: `${label} 成功`,
-        responseTimeMs: Date.now() - startedAt,
+        responseTimeMs,
         source: 'smart_research'
       });
-      return { ok: true, value };
-    } catch (error) {
-      const status = isNotConfiguredError(error) ? 'paused' : 'down';
-      const message = error instanceof Error ? error.message : String(error);
-      attempts.push({
-        provider: providerId,
-        status,
-        message,
-        responseTimeMs: Date.now() - startedAt
-      });
+      try {
+        healthStore?.recordSuccess?.(providerId, fingerprint);
+      } catch {
+        // Provider health is advisory; it must never break a search.
+      }
+      return { ok: true, value: outcome.value };
+    }
+
+    const classification = classifyProviderError(outcome.error);
+    const errorType = classification.errorType;
+    const cancelled = errorType === 'cancelled';
+    const notConfigured = errorType === 'config_error' || isNotConfiguredError(outcome.error);
+    const status = cancelled ? 'cancelled' : notConfigured ? 'paused' : 'down';
+    const message = cancelled
+      ? `达到同轮快源截断时间（${Math.round(effectiveCutoffMs)}ms），已取消`
+      : describeProviderFailure(outcome.error, errorType);
+    attempts.push({
+      provider: providerId,
+      status,
+      message,
+      responseTimeMs,
+      errorType,
+      ...(cancelled ? { cancelled: true } : {})
+    });
+    if (!cancelled) {
       recordMonitor(monitor, providerId, {
         status,
         message,
-        responseTimeMs: Date.now() - startedAt,
+        responseTimeMs,
+        errorType,
         source: 'smart_research'
       });
-      return { ok: false, error: message };
+      try {
+        healthStore?.recordFailure?.(providerId, fingerprint, outcome.error);
+      } catch {
+        // Provider health is advisory; it must never break a search.
+      }
+    }
+    return {
+      ok: false, error: message, errorType, cancelled,
+      hideUnconfiguredEvidence: isNotConfiguredError(classification.message)
+    };
+  };
+
+  const startProvider = ({ id, label, fast = false, timeoutMs: providerTimeoutMs, factory }) => {
+    const { fingerprint, state } = readCooldown(id);
+    if (state?.inCooldown && id !== halfOpenProvider) {
+      const remainingSeconds = Math.max(1, Math.ceil((state.remainingMs || 0) / 1000));
+      const message = `冷却中（剩余 ${remainingSeconds}s）`;
+      attempts.push({
+        provider: id,
+        status: 'paused',
+        skippedReason: 'cooldown',
+        message,
+        responseTimeMs: 0,
+        errorType: state.errorType || null
+      });
+      return {
+        id,
+        fast,
+        task: null,
+        promise: Promise.resolve({
+          ok: false,
+          error: message,
+          errorType: state.errorType || null,
+          skipped: true,
+          skippedReason: 'cooldown'
+        })
+      };
+    }
+
+    const task = settleProviderCall(({ signal }) => factory({ signal }), {
+      timeoutMs: providerTimeoutMs,
+      providerId: id
+    });
+    return {
+      id,
+      fast,
+      task,
+      promise: task.promise.then((outcome) => finalizeOutcome(id, label, outcome, fingerprint))
+    };
+  };
+
+  const providerDefinitions = [
+    {
+      id: 'libresearch',
+      label: 'LibreSearch 搜索',
+      fast: true,
+      timeoutMs,
+      factory: async ({ signal }) => {
+        const { payload, params } = await executeSearch({
+          endpoint: config.searchEndpoint,
+          defaultParams: config.defaultParams,
+          query,
+          signal,
+          // strategyOverrides 的 categories/time_range 会覆盖默认值并真正进入 LibreSearch/SearXNG 查询串。
+          overrides: {
+            pageno: '1',
+            categories: config.defaultParams?.categories || 'general',
+            ...strategyOverrides
+          }
+        });
+        return { payload, params };
+      }
+    },
+    {
+      id: 'search2api',
+      label: 'Search-2api 答案',
+      timeoutMs: Math.min(timeoutMs, 90_000),
+      factory: ({ signal }) => callSearch2Api(config, {
+        prompt: query,
+        timeoutMs: Math.min(timeoutMs, 90_000),
+        signal
+      })
+    },
+    {
+      id: 'tavily',
+      label: 'Tavily Search',
+      fast: true,
+      timeoutMs,
+      factory: () => executeTavilySearchOnly({ config, query, maxResults: effectiveLimit })
+    },
+    {
+      id: 'perplexity',
+      label: 'Perplexity 答案',
+      timeoutMs: Math.min(timeoutMs, 60_000),
+      factory: ({ signal }) => callPerplexity(config, {
+        prompt: query,
+        timeoutMs: Math.min(timeoutMs, 60_000),
+        signal
+      })
+    },
+    {
+      id: 'serper',
+      label: 'Serper Google SERP',
+      fast: true,
+      timeoutMs: Math.min(timeoutMs, 20_000),
+      factory: () => executeSerperSearch({
+        config,
+        query,
+        maxResults: effectiveLimit,
+        timeoutMs: Math.min(timeoutMs, 20_000)
+      })
+    },
+    {
+      id: 'exa',
+      label: 'Exa 语义检索',
+      fast: true,
+      timeoutMs: Math.min(timeoutMs, 20_000),
+      factory: () => executeExaSearch({
+        config,
+        query,
+        maxResults: effectiveLimit,
+        timeoutMs: Math.min(timeoutMs, 20_000)
+      })
+    }
+  ];
+
+  const preflight = new Map(providerDefinitions.map((definition) => [definition.id, readCooldown(definition.id)]));
+  const fastDefinitions = providerDefinitions.filter((definition) => definition.fast);
+  const fusion = getFusionPublicConfig(config);
+  const indexConfigured = {
+    libresearch: Boolean(config.searchEndpoint),
+    tavily: fusion.tavilyEnabled && fusion.hasTavilyCredentials,
+    serper: getSerperPublicConfig(config).hasSerperAccess,
+    exa: getExaPublicConfig(config).hasExaAccess
+  };
+  // Only half-open selection uses the configured set; cutoff timing still tracks all fast attempts.
+  const eligibleFastIds = fastDefinitions.map(({ id }) => id).filter((id) => indexConfigured[id]);
+  const allFastCooling = eligibleFastIds.length > 0 && eligibleFastIds.every((id) => preflight.get(id)?.state?.inCooldown);
+  let halfOpenProvider = null;
+  if (allFastCooling) {
+    try {
+      halfOpenProvider = healthStore?.pickHalfOpenFallback?.(eligibleFastIds, config) || null;
+    } catch {
+      halfOpenProvider = null;
+    }
+    if (!halfOpenProvider) {
+      halfOpenProvider = eligibleFastIds
+        .map((id) => ({ id, state: preflight.get(id)?.state }))
+        .filter((item) => item.state?.inCooldown)
+        .sort((left, right) => (left.state.cooldownUntil || Infinity) - (right.state.cooldownUntil || Infinity))[0]?.id || null;
+    }
+  }
+
+  const entries = providerDefinitions.map((definition) => startProvider(definition));
+  const results = {};
+  const fastFinished = new Set();
+  const fastSuccessful = new Set();
+  const fastUrls = new Set();
+  let cutoffTimer = null;
+
+  const cancelRemaining = () => {
+    const cutoffError = createCutoffError(effectiveCutoffMs);
+    for (const entry of entries) {
+      if (entry.task && !entry.task.isSettled()) {
+        entry.task.cancel(cutoffError);
+      }
+    }
+  };
+  const armCutoff = () => {
+    if (cutoffTimer) return;
+    cutoffTimer = setTimeout(cancelRemaining, effectiveCutoffMs);
+  };
+  const trackFastCompletion = (providerId, result) => {
+    if (!FAST_INDEX_PROVIDER_IDS.includes(providerId) || fastFinished.has(providerId)) return;
+    fastFinished.add(providerId);
+    if (result.ok) {
+      fastSuccessful.add(providerId);
+      for (const url of extractFastProviderUrls(providerId, result.value)) {
+        fastUrls.add(url);
+      }
+    }
+    if (
+      (fastSuccessful.size >= 2 && fastUrls.size >= 8) ||
+      fastFinished.size >= fastDefinitions.length
+    ) {
+      armCutoff();
     }
   };
 
-  const [libre, search2api, tavily, perplexity, serper, exa] = await Promise.all([
-    run('libresearch', 'LibreSearch 搜索', async () => {
-      const { payload, params } = await executeSearch({
-        endpoint: config.searchEndpoint,
-        defaultParams: config.defaultParams,
-        query,
-        // strategyOverrides 的 categories/time_range 会覆盖默认值并真正进入 LibreSearch/SearXNG 查询串。
-        overrides: {
-          pageno: '1',
-          categories: config.defaultParams?.categories || 'general',
-          ...strategyOverrides
-        }
-      });
-      return { payload, params };
-    }),
-    run('search2api', 'Search-2api 答案', () => callSearch2Api(config, { prompt: query, timeoutMs: Math.min(timeoutMs, 90_000) })),
-    run('tavily', 'Tavily Search', () => executeTavilySearchOnly({ config, query, maxResults: effectiveLimit })),
-    run('perplexity', 'Perplexity 答案', () => callPerplexity(config, { prompt: query, timeoutMs: Math.min(timeoutMs, 60_000) })),
-    run('serper', 'Serper Google SERP', () => executeSerperSearch({ config, query, maxResults: effectiveLimit, timeoutMs: Math.min(timeoutMs, 20_000) })),
-    run('exa', 'Exa 语义检索', () => executeExaSearch({ config, query, maxResults: effectiveLimit, timeoutMs: Math.min(timeoutMs, 20_000) }))
-  ]);
+  await Promise.all(entries.map((entry) => entry.promise.then((result) => {
+    results[entry.id] = result;
+    trackFastCompletion(entry.id, result);
+  })));
+  if (cutoffTimer) clearTimeout(cutoffTimer);
+
+  const libre = results.libresearch || { ok: false, error: 'LibreSearch 未返回' };
+  const search2api = results.search2api || { ok: false, error: 'Search-2api 未返回' };
+  const tavily = results.tavily || { ok: false, error: 'Tavily 未返回' };
+  const perplexity = results.perplexity || { ok: false, error: 'Perplexity 未返回' };
+  const serper = results.serper || { ok: false, error: 'Serper 未返回' };
+  const exa = results.exa || { ok: false, error: 'Exa 未返回' };
+
+  const run = (providerId, label, fn, providerTimeoutMs = timeoutMs) => startProvider({
+    id: providerId,
+    label,
+    timeoutMs: providerTimeoutMs,
+    factory: fn
+  }).promise;
 
   if (libre.ok) {
     const content = buildSummaryLines({ query, params: libre.value.params, payload: libre.value.payload }).join('\n');
@@ -274,7 +543,12 @@ export async function executeSmartResearch({
   if (search2api.ok) {
     const content = `## Search-2api\n模型: ${search2api.value.model}\n模式: ${search2api.value.mode}\n\n${search2api.value.content}`;
     evidence.push(content);
-    evidenceBlocks.push({ provider: 'search2api', title: 'Search-2api answer', content });
+    evidenceBlocks.push({
+      provider: 'search2api',
+      title: 'Search-2api answer',
+      content,
+      quality: search2api.value.quality
+    });
   } else {
     const content = `## Search-2api\n失败: ${search2api.error}`;
     evidence.push(content);
@@ -294,7 +568,12 @@ export async function executeSmartResearch({
   if (perplexity.ok) {
     const content = `## Perplexity\n模型: ${perplexity.value.model}\n\n${perplexity.value.content}`;
     evidence.push(content);
-    evidenceBlocks.push({ provider: 'perplexity', title: 'Perplexity answer', content });
+    evidenceBlocks.push({
+      provider: 'perplexity',
+      title: 'Perplexity answer',
+      content,
+      quality: perplexity.value.quality
+    });
     if (Array.isArray(perplexity.value.sources) && perplexity.value.sources.length) {
       sourceGroups.push(perplexity.value.sources.map((s) => ({
         title: (s && (s.title || s.name)) || (typeof s === 'string' ? s : s?.url) || 'source',
@@ -302,7 +581,7 @@ export async function executeSmartResearch({
         provider: 'perplexity'
       })));
     }
-  } else if (!isNotConfiguredError(perplexity.error)) {
+  } else if (!perplexity.hideUnconfiguredEvidence) {
     // 未配置(第6源可选)时静默跳过，不给证据流加噪声；真失败才记录(仅展示层)
     const content = `## Perplexity\n失败: ${perplexity.error}`;
     evidence.push(content);
@@ -315,7 +594,7 @@ export async function executeSmartResearch({
     if (Array.isArray(serper.value.sources) && serper.value.sources.length) {
       sourceGroups.push(serper.value.sources);
     }
-  } else if (!isNotConfiguredError(serper.error)) {
+  } else if (!serper.hideUnconfiguredEvidence) {
     const content = `## Serper\n失败: ${serper.error}`;
     evidence.push(content);
   }
@@ -327,7 +606,7 @@ export async function executeSmartResearch({
     if (Array.isArray(exa.value.sources) && exa.value.sources.length) {
       sourceGroups.push(exa.value.sources);
     }
-  } else if (!isNotConfiguredError(exa.error)) {
+  } else if (!exa.hideUnconfiguredEvidence) {
     const content = `## Exa\n失败: ${exa.error}`;
     evidence.push(content);
   }
@@ -385,81 +664,92 @@ export async function executeSmartResearch({
     const gapOverrides = { pageno: '1', categories: altCategories };
     // 只有时效性查询才套时间窗; 静态技术/知识问题不加 time_range。
     if (intent === 'news') gapOverrides.time_range = 'week';
-    const supplementary = await run('libresearch', `LibreSearch 补搜 (gap-fill ${altCategories})`, async () => {
+    const supplementary = await run('libresearch', `LibreSearch 补搜 (gap-fill ${altCategories})`, async ({ signal } = {}) => {
       const { payload, params } = await executeSearch({
         endpoint: config.searchEndpoint,
         defaultParams: config.defaultParams,
         query,
+        signal,
         overrides: gapOverrides
       });
       return { payload, params };
-    });
+    }, timeoutMs);
+    let gapAcceptedCount = 0;
+    let gapRejectedCount = 0;
     if (supplementary.ok) {
       const supItems = getLibreResultItems(supplementary.value.payload, effectiveLimit)
         .map((item) => ({ ...item, provider: 'libresearch' }));
-      const content = buildSummaryLines({ query, params: supplementary.value.params, payload: supplementary.value.payload }).join('\n');
-      evidence.push(content);
-      evidenceBlocks.push({ provider: 'libresearch', title: `LibreSearch gap-fill (${altCategories})`, content });
-      sourceGroups.push(supItems);
-      // 补搜结果与首轮信源合并 —— 与 tavily/search2api 命中的同 URL 会因此获得 ≥2 独立源佐证。
-      sources = mergeSources(...sourceGroups).slice(0, Math.max(effectiveLimit, 1) * 2);
-      pipeline = buildEvidencePipeline({
+      const topPrimaryScore = pipeline.items[0]?.score ?? 0;
+      const minimumGapScore = Math.max(0.15, topPrimaryScore * 0.3);
+      const normalizedGapItems = buildEvidencePipeline({
         query,
-        sources,
-        evidenceBlocks,
-        fetched,
-        attempts,
-        limit: Math.max(effectiveLimit, 1) * 2
-      });
+        sources: supItems,
+        evidenceBlocks: [],
+        fetched: [],
+        attempts: [],
+        limit: Math.max(supItems.length, 1)
+      }).items;
+      const acceptedGapItems = normalizedGapItems.filter((item) => (
+        (item.relevance ?? 0) > 0 && (item.score ?? 0) >= minimumGapScore
+      ));
+      gapAcceptedCount = acceptedGapItems.length;
+      gapRejectedCount = Math.max(0, normalizedGapItems.length - acceptedGapItems.length);
+
+      // 只过滤补搜新增条目；主搜结果绝对不在这里删除或改写。
+      // fail-open 语义：若补搜全是跑题/低分噪声，就整轮不追加，而不是污染证据流。
+      if (acceptedGapItems.length) {
+        const content = [
+          `## LibreSearch 补搜 (gap-fill ${altCategories})`,
+          ...acceptedGapItems.slice(0, effectiveLimit).flatMap((item, index) => [
+            `- (${index + 1}) ${item.title || item.url || '结果'}`,
+            item.url ? `  链接: ${item.url}` : '',
+            item.description ? `  摘要: ${item.description}` : ''
+          ].filter(Boolean))
+        ].join('\n');
+        evidence.push(content);
+        evidenceBlocks.push({ provider: 'libresearch', title: `LibreSearch gap-fill (${altCategories})`, content });
+        sourceGroups.push(acceptedGapItems);
+        // 补搜结果与首轮信源合并 —— 与 tavily/search2api 命中的同 URL 会因此获得 ≥2 独立源佐证。
+        sources = mergeSources(...sourceGroups).slice(0, Math.max(effectiveLimit, 1) * 2);
+        pipeline = buildEvidencePipeline({
+          query,
+          sources,
+          evidenceBlocks,
+          fetched,
+          attempts,
+          limit: Math.max(effectiveLimit, 1) * 2
+        });
+      }
     }
     gapFill = {
       ran: true,
       ok: supplementary.ok,
       categories: altCategories,
       confidenceBefore,
-      confidenceAfter: pipeline.crossCheck.confidence
+      confidenceAfter: pipeline.crossCheck.confidence,
+      acceptedCount: gapAcceptedCount,
+      filteredOutCount: gapRejectedCount
     };
+  }
+
+  if (summarizeMode.mode === 'auto') {
+    effectiveSummarize = anyEvidence && shouldAutoSummarize({ query, pipeline, attempts });
+    if (!effectiveSummarize) {
+      summarySkippedReason = explainAutoSummarizeSkip({ query, pipeline, attempts, anyEvidence });
+    }
   }
 
   let answer = '';
   if (effectiveSummarize && anyEvidence) {
-    const startedAt = Date.now();
-    try {
-      const result = await executeGrokWebSearch({
-        config,
-        query: buildResearchSynthesisPrompt(pipeline),
-        extraSources: 0,
-        timeoutMs: Math.min(timeoutMs, GROK_SUMMARY_TIMEOUT_MS)
-      });
-      answer = result.content;
-      sourceGroups.push(result.sources);
-      attempts.push({
-        provider: 'grok',
-        status: 'up',
-        message: 'Grok 汇总成功',
-        responseTimeMs: Date.now() - startedAt
-      });
-      recordMonitor(monitor, 'grok', {
-        ok: true,
-        message: 'Grok 汇总成功',
-        responseTimeMs: Date.now() - startedAt,
-        source: 'smart_research'
-      });
-    } catch (error) {
-      const status = isNotConfiguredError(error) ? 'paused' : 'down';
-      const message = error instanceof Error ? error.message : String(error);
-      attempts.push({
-        provider: 'grok',
-        status,
-        message,
-        responseTimeMs: Date.now() - startedAt
-      });
-      recordMonitor(monitor, 'grok', {
-        status,
-        message,
-        responseTimeMs: Date.now() - startedAt,
-        source: 'smart_research'
-      });
+    const grokResult = await run('grok', 'Grok 汇总', () => executeGrokWebSearch({
+      config,
+      query: buildResearchSynthesisPrompt(pipeline),
+      extraSources: 0,
+      timeoutMs: Math.min(timeoutMs, GROK_SUMMARY_TIMEOUT_MS)
+    }), Math.min(timeoutMs, GROK_SUMMARY_TIMEOUT_MS));
+    if (grokResult.ok) {
+      answer = grokResult.value.content;
+      sourceGroups.push(grokResult.value.sources);
     }
   }
 
@@ -468,6 +758,8 @@ export async function executeSmartResearch({
     mode: 'keyword',
     strategy: resolvedStrategy?.id ?? 'fast',
     summarize: effectiveSummarize,
+    summarizeMode: summarizeMode.mode,
+    ...(summarySkippedReason ? { summarySkippedReason } : {}),
     query,
     attempts,
     providers: providerMap(attempts),
@@ -525,6 +817,8 @@ export function formatSmartResearchResult(result) {
   }
   if (result.answer) {
     lines.push('', '## 汇总答案', result.answer);
+  } else if (result.summarySkippedReason) {
+    lines.push('', '## 汇总答案', `自动汇总已跳过（${result.summarySkippedReason}），以下为已取得证据。`);
   } else if (result.summarize === false) {
     lines.push('', '## 汇总答案', '汇总已按请求关闭 (summarization: disabled)，以下为已取得证据。');
   } else if (result.mode === 'keyword') {
@@ -557,11 +851,14 @@ export function formatSmartResearchResult(result) {
 
 // Perplexity(第6源，可选)：OpenAI 兼容 chat 到内置 perplexity 服务(vendored escapeWu/perplexity-ai)。
 // 未配 PERPLEXITY_API_URL 就抛"未配置"，run() 记 paused、smart_research 静默跳过。
-async function callPerplexity(config, { prompt, model, timeoutMs = 45_000 }) {
+async function callPerplexity(config, { prompt, model, timeoutMs = 45_000, signal }) {
   if (!config.perplexityApiUrl) {
     throw new Error('未配置 PERPLEXITY_API_URL，跳过 Perplexity');
   }
   const controller = new AbortController();
+  const abortOuter = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener?.('abort', abortOuter, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(`${config.perplexityApiUrl.replace(/\/+$/, '')}/chat/completions`, {
@@ -585,26 +882,36 @@ async function callPerplexity(config, { prompt, model, timeoutMs = 45_000 }) {
     if (!content.trim()) {
       throw new Error('Perplexity 返回空内容');
     }
-    if (/sign up and repeat your request|please sign in|log in to continue/i.test(content)) {
-      throw new Error('Perplexity 登录已失效，需刷新 Cookie');
+    const quality = assessModelAnswerQuality(content);
+    if (quality.quality === 'auth_wall') {
+      const error = new Error('Perplexity 登录已失效或命中认证墙，需刷新 Cookie');
+      error.code = 'AUTH_WALL';
+      error.status = 401;
+      throw error;
     }
     return {
       content: content.trim(),
       model: data?.model || model || 'perplexity',
-      sources: Array.isArray(data?.sources) ? data.sources : []
+      sources: Array.isArray(data?.sources) ? data.sources : [],
+      quality: quality.quality,
+      qualityReason: quality.reason
     };
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener?.('abort', abortOuter);
   }
 }
 
-async function callSearch2Api(config, { prompt, model = 'search-sh-ai', timeoutMs = DEFAULT_TIMEOUT_MS, stream = true }) {
+async function callSearch2Api(config, { prompt, model = 'search-sh-ai', timeoutMs = DEFAULT_TIMEOUT_MS, stream = true, signal }) {
   if (!config.searchShChatEndpoint) {
     throw new Error('未配置 SEARCH_SH_CHAT_ENDPOINT，无法调用 Search-2api');
   }
 
   const fetchOnce = async (useStream) => {
     const controller = new AbortController();
+    const abortOuter = () => controller.abort();
+    if (signal?.aborted) controller.abort();
+    else signal?.addEventListener?.('abort', abortOuter, { once: true });
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(config.searchShChatEndpoint, {
@@ -628,14 +935,15 @@ async function callSearch2Api(config, { prompt, model = 'search-sh-ai', timeoutM
       if (useStream) {
         const content = extractSearch2ApiSseText(text);
         if (!content) throw new Error('Search-2api 流式响应未返回有效内容');
-        return { model, mode: 'stream', content, raw: text.slice(0, 4000) };
+        return applyModelAnswerQuality('Search-2api', { model, mode: 'stream', content, raw: text.slice(0, 4000) });
       }
       const payload = text ? JSON.parse(text) : {};
       const content = extractSearch2ApiJsonText(payload);
       if (!content) throw new Error('Search-2api 非流式响应未返回有效内容');
-      return { model, mode: 'non-stream', content, payload };
+      return applyModelAnswerQuality('Search-2api', { model, mode: 'non-stream', content, payload });
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener?.('abort', abortOuter);
     }
   };
 
@@ -643,6 +951,7 @@ async function callSearch2Api(config, { prompt, model = 'search-sh-ai', timeoutM
   try {
     return await fetchOnce(true);
   } catch (streamError) {
+    if (signal?.aborted) throw streamError;
     const fallback = await fetchOnce(false);
     return { ...fallback, fallback: streamError instanceof Error ? streamError.message : String(streamError) };
   }
@@ -716,6 +1025,147 @@ function buildUrlSummaryPrompt({ url, question, content }) {
     'Use only this fetched content unless clearly stating that more evidence is needed.',
     content.slice(0, MAX_CONTENT_FOR_GROK)
   ].join('\n');
+}
+
+function weightedTextLength(text) {
+  let weighted = 0;
+  for (const char of String(text || '').replace(/\s+/gu, '')) {
+    weighted += /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]$/u.test(char) ? 2 : 1;
+  }
+  return weighted;
+}
+
+function looksLikeQuestionOrComparison(query = '') {
+  const text = String(query || '').trim().toLowerCase();
+  if (!text) return false;
+  return /[?？]/u.test(text) ||
+    /^(who|what|when|where|why|how|which)\b/iu.test(text) ||
+    /\b(vs|versus|compare|comparison|difference|better|best)\b/iu.test(text) ||
+    /什么|为何|为什么|如何|怎么|怎样|哪个|哪些|谁|是否|是不是|对比|比较|区别|多少/u.test(text);
+}
+
+function normalizeSummarizeMode(value) {
+  if (typeof value === 'boolean') {
+    return { mode: value ? 'true' : 'false', enabled: value };
+  }
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'auto') return { mode: 'auto', enabled: true };
+    if (normalized === 'false') return { mode: 'false', enabled: false };
+    if (normalized === 'true') return { mode: 'true', enabled: true };
+  }
+  // 兼容旧调用方的 truthy/falsy 传参；undefined 已在调用处落到策略默认 true。
+  return { mode: value ? 'true' : 'false', enabled: Boolean(value) };
+}
+
+function explainAutoSummarizeSkip({ query, pipeline, attempts, anyEvidence }) {
+  if (!anyEvidence) return '没有可用证据';
+  const successfulProviders = new Set(
+    attempts
+      .filter((attempt) => attempt?.status === 'up' && attempt?.provider && attempt.provider !== 'grok')
+      .map((attempt) => attempt.provider)
+  );
+  if (successfulProviders.size < 2) return '成功证据源少于 2 个';
+  const itemCount = Array.isArray(pipeline?.items) ? pipeline.items.length : 0;
+  if (itemCount < 5) return '排序证据少于 5 条';
+  void query;
+  return '查询较短且不像问题或对比，直接证据已足够';
+}
+
+function applyModelAnswerQuality(label, result) {
+  const quality = assessModelAnswerQuality(result?.content || '');
+  if (quality.quality === 'auth_wall') {
+    const error = new Error(`${label} 登录已失效或命中认证墙，需刷新登录凭证`);
+    error.code = 'AUTH_WALL';
+    error.status = 401;
+    throw error;
+  }
+  return {
+    ...result,
+    quality: quality.quality,
+    qualityReason: quality.reason
+  };
+}
+
+function createCutoffError(cutoffMs) {
+  const error = new Error(`cutoff cancelled after ${Math.round(cutoffMs)}ms`);
+  error.name = 'AbortError';
+  error.code = 'CUTOFF_CANCELLED';
+  error.isCutoffCancel = true;
+  return error;
+}
+
+function createProviderAbortError(providerId) {
+  const error = new Error(`${providerId} aborted`);
+  error.name = 'AbortError';
+  return error;
+}
+
+function extractFastProviderUrls(providerId, value) {
+  let items = [];
+  if (providerId === 'libresearch') {
+    items = Array.isArray(value?.payload?.results) ? value.payload.results : [];
+  } else if (providerId === 'tavily') {
+    items = Array.isArray(value?.results) ? value.results : [];
+  } else {
+    items = Array.isArray(value?.sources) ? value.sources : [];
+  }
+  return items
+    .map((item) => (typeof item === 'string' ? item : item?.url || item?.href || item?.link || ''))
+    .map((url) => String(url || '').trim())
+    .filter(Boolean);
+}
+
+function settleProviderCall(factory, { timeoutMs = DEFAULT_TIMEOUT_MS, providerId = 'provider' } = {}) {
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Number(timeoutMs)
+    : DEFAULT_TIMEOUT_MS;
+  let settled = false;
+  let cancelError = null;
+  let timer = null;
+
+  const promise = new Promise((resolve) => {
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({
+        ...result,
+        durationMs: Math.max(0, Date.now() - startedAt)
+      });
+    };
+
+    timer = setTimeout(() => {
+      const error = new Error(`${providerId} 请求超时`);
+      error.name = 'TimeoutError';
+      cancelError = error;
+      controller.abort(error);
+    }, effectiveTimeoutMs);
+
+    controller.signal.addEventListener('abort', () => {
+      finish({ ok: false, error: cancelError || createProviderAbortError(providerId) });
+    }, { once: true });
+
+    Promise.resolve()
+      .then(() => factory({ signal: controller.signal }))
+      .then(
+        (value) => finish({ ok: true, value }),
+        (error) => finish({ ok: false, error })
+      );
+  });
+
+  return {
+    promise,
+    controller,
+    isSettled: () => settled,
+    cancel(error) {
+      if (settled) return;
+      cancelError = error || createProviderAbortError(providerId);
+      controller.abort(cancelError);
+    }
+  };
 }
 
 // 按查询意图粗分类目: 技术/文档(it) · 时效/新闻(news) · 通用(general)。

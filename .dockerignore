@@ -49,6 +49,8 @@ PROJECT_MAP.md
 **/LOG.md
 **/LOG.archive.md
 **/PROJECT_MAP.md
+PROJECT_MAP.md.bak-*
+**/PROJECT_MAP.md.bak-*
 TASK_LOG.md
 HF_MIGRATION_PLAN.md
 HF_SPACE_CONSOLIDATION_PLAN.md

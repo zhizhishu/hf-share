@@ -3,6 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
     <title>FusionSearch 控制台</title>
     <link rel="icon" href="/admin/assets/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/admin/assets/style.css?v=BUILD_VER" />
@@ -12,21 +13,18 @@
       <header class="page-head">
         <div class="brand">
           <svg class="brand-mark" viewBox="0 0 100 100" aria-hidden="true">
-            <path class="mark-line" d="M50 15 C70 15 85 30 85 50 C85 65 75 75 70 80 M50 15 C30 15 15 30 15 50 C15 65 25 75 30 80" />
-            <path class="mark-line" d="M30 80 Q30 90 20 90" />
-            <path class="mark-line" d="M43 77 Q43 90 38 90" />
-            <path class="mark-line" d="M57 77 Q57 90 62 90" />
-            <path class="mark-line" d="M70 80 Q70 90 80 90" />
+            <path fill="#141413" d="M10 10H61V36H47V24H24V47H36V61H10ZM90 90H39V64H53V76H76V53H64V39H90Z" />
+            <rect x="39" y="39" width="22" height="22" fill="#c43e14" />
           </svg>
-          <div>
-            <h1>FusionSearch</h1>
-            <p>多源聚合搜索控制台</p>
-          </div>
+          <h1>FusionSearch</h1>
+        </div>
+        <div class="top-telemetry" role="status">
+          <span class="status-pill" id="runtimeStatus">连接中</span>
+          <small id="configSummary" hidden></small>
         </div>
         <div class="head-actions">
-          <span class="status-pill" id="runtimeStatus">连接中</span>
           <button class="soft-button head-button" id="logoutAdmin" type="button" hidden>退出登录</button>
-          <button class="icon-button" id="refreshConfig" type="button" title="重新读取配置与状态" aria-label="刷新配置">
+          <button class="icon-button" id="refreshConfig" type="button" title="重新读取配置与状态" aria-label="刷新状态" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.1 6.6M3 12A9 9 0 0 1 18.1 5.4M18 3v5h-5M6 21v-5h5" /></svg>
           </button>
         </div>
@@ -34,12 +32,15 @@
 
       <section class="login-panel" id="loginPanel" hidden>
         <div class="panel-title">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5c0 4.5 3 8.5 7 10 4-1.5 7-5.5 7-10V6l-7-3Z" /></svg>
+          <svg class="brand-mark" viewBox="0 0 100 100" aria-hidden="true">
+            <path fill="#141413" d="M10 10H61V36H47V24H24V47H36V61H10ZM90 90H39V64H53V76H76V53H64V39H90Z" />
+            <rect x="39" y="39" width="22" height="22" fill="#c43e14" />
+          </svg>
           <h2>管理员登录</h2>
         </div>
-        <p class="field-note" id="loginHint">请输入管理口令进入控制台，口令仅保存在当前浏览器会话里。</p>
+        <p class="field-note" id="loginHint">请输入管理口令进入控制台。</p>
         <div class="test-row">
-          <input id="adminTokenInput" type="password" autocomplete="current-password" placeholder="输入管理口令，按回车即可登录" />
+          <input id="adminTokenInput" aria-label="管理口令" type="password" autocomplete="current-password" placeholder="输入管理口令，按回车即可登录" />
           <button class="primary-button" id="loginAdmin" type="button">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l5-5-5-5M15 12H3M21 3v18" /></svg>
             进入控制台
@@ -48,87 +49,58 @@
       </section>
 
       <div class="workbench" hidden>
-        <nav class="side-rail" aria-label="主导航">
-          <div class="rail-title">
-            <svg viewBox="0 0 100 100" aria-hidden="true">
-              <path d="M50 15 C70 15 85 30 85 50 C85 65 75 75 70 80 M50 15 C30 15 15 30 15 50 C15 65 25 75 30 80" />
-              <path d="M30 80 Q30 90 20 90M43 77 Q43 90 38 90M57 77 Q57 90 62 90M70 80 Q70 90 80 90" />
-            </svg>
-            <span>控制台</span>
+        <aside class="workbench-rail">
+          <nav class="side-rail" aria-label="主导航">
+            <a class="rail-item active" href="#channels:libresearch" data-group="channels" aria-current="page">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z" /></svg>
+              <span>渠道配置</span>
+            </a>
+            <a class="rail-item" href="#status:monitoring" data-group="status">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h4l2-7 4 14 2-7h4" /></svg>
+              <span>运行状态</span>
+            </a>
+            <a class="rail-item" href="#access:client" data-group="access">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8 5 11a4 4 0 0 0 6 6l3-3m2 2 3-3a4 4 0 0 0-6-6l-3 3m-1 5 6-6" /></svg>
+              <span>接入与使用</span>
+            </a>
+            <a class="rail-item" href="#security:session" data-group="security">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5c0 4.5 3 8.5 7 10 4-1.5 7-5.5 7-10V6l-7-3Z" /></svg>
+              <span>安全与备份</span>
+            </a>
+          </nav>
+          <div id="mobileChannelNav" class="mobile-channel-nav" hidden>
+            <label for="mobileChannelSelect">当前渠道</label>
+            <select id="mobileChannelSelect"></select>
           </div>
-          <a class="rail-item" href="#status:monitoring" data-group="status">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h4l2-7 4 14 2-7h4" /></svg>
-            <span>状态监控</span>
-          </a>
-          <a class="rail-item active" href="#sources:libresearch" data-group="sources" aria-current="page">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M10.8 18a7.2 7.2 0 1 1 0-14.4 7.2 7.2 0 0 1 0 14.4Z" /></svg>
-            <span>基础搜索</span>
-          </a>
-          <a class="rail-item" href="#fusion:keys" data-group="fusion">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM17 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM12 22a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM8.5 7l2.5 9M15.5 7 13 16M10 5h4" /></svg>
-            <span>密钥与渠道</span>
-          </a>
-          <a class="rail-item" href="#tests:libresearch-test" data-group="tests">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7" /></svg>
-            <span>单项测试</span>
-          </a>
-          <a class="rail-item" href="#mcp:full" data-group="mcp">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M7 12h10M9 17h6" /></svg>
-            <span>MCP 接入</span>
-          </a>
-          <a class="rail-item" href="#deploy:docker" data-group="deploy">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16v10H4zM8 7V4h8v3M8 17v3M16 17v3" /></svg>
-            <span>部署信息</span>
-          </a>
-          <a class="rail-item" href="#security:session" data-group="security">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5c0 4.5 3 8.5 7 10 4-1.5 7-5.5 7-10V6l-7-3Z" /></svg>
-            <span>安全会话</span>
-          </a>
-        </nav>
+        </aside>
 
         <main class="content-shell">
-          <aside class="sub-rail" aria-label="子功能切换">
+          <nav class="sub-rail" aria-label="子功能切换">
             <div class="subnav-group" data-subnav-group="status" hidden>
               <button class="subnav-item active" type="button" data-subview="monitoring">健康看板</button>
-              <button class="subnav-item" type="button" data-subview="runtime">运行概览</button>
               <button class="subnav-item" type="button" data-subview="logs">运行日志</button>
             </div>
-            <div class="subnav-group active" data-subnav-group="sources">
+            <div class="subnav-group active" data-subnav-group="channels">
               <button class="subnav-item active" type="button" data-subview="libresearch">LibreSearch</button>
               <button class="subnav-item" type="button" data-subview="search2api">Search-2api</button>
-            </div>
-            <div class="subnav-group" data-subnav-group="fusion" hidden>
-              <button class="subnav-item active" type="button" data-subview="keys">密钥总览</button>
-              <button class="subnav-item" type="button" data-subview="grok">Grok 汇总</button>
-              <button class="subnav-item" type="button" data-subview="prompt">汇总提示词</button>
+              <button class="subnav-item" type="button" data-subview="grok">Grok</button>
               <button class="subnav-item" type="button" data-subview="tavily">Tavily</button>
               <button class="subnav-item" type="button" data-subview="firecrawl">Firecrawl</button>
               <button class="subnav-item" type="button" data-subview="perplexity">Perplexity</button>
               <button class="subnav-item" type="button" data-subview="serper">Serper</button>
               <button class="subnav-item" type="button" data-subview="exa">Exa</button>
+              <button class="subnav-item nav-divider" type="button" data-subview="prompt">汇总提示词</button>
+              <button class="subnav-item" type="button" data-subview="keys">全部密钥速览</button>
             </div>
-            <div class="subnav-group" data-subnav-group="tests" hidden>
-              <button class="subnav-item active" type="button" data-subview="libresearch-test">LibreSearch</button>
-              <button class="subnav-item" type="button" data-subview="search2api-test">Search-2api</button>
-              <button class="subnav-item" type="button" data-subview="grok-test">Grok</button>
-              <button class="subnav-item" type="button" data-subview="tavily-test">Tavily</button>
-              <button class="subnav-item" type="button" data-subview="firecrawl-test">Firecrawl</button>
-              <button class="subnav-item" type="button" data-subview="perplexity-test">Perplexity</button>
-              <button class="subnav-item" type="button" data-subview="serper-test">Serper</button>
-              <button class="subnav-item" type="button" data-subview="exa-test">Exa</button>
-            </div>
-            <div class="subnav-group" data-subnav-group="mcp" hidden>
-              <button class="subnav-item active" type="button" data-subview="full">工具清单</button>
-            </div>
-            <div class="subnav-group" data-subnav-group="deploy" hidden>
-              <button class="subnav-item active" type="button" data-subview="docker">容器环境</button>
-              <button class="subnav-item" type="button" data-subview="hf">Hugging Face</button>
-              <button class="subnav-item" type="button" data-subview="routes">对外路径</button>
+            <div class="subnav-group" data-subnav-group="access" hidden>
+              <button class="subnav-item" type="button" data-subview="client">客户端接入</button>
+              <button class="subnav-item" type="button" data-subview="saving">保存与运行说明</button>
             </div>
             <div class="subnav-group" data-subnav-group="security" hidden>
-              <button class="subnav-item active" type="button" data-subview="session">登录与会话</button>
+              <button class="subnav-item" type="button" data-subview="session">管理口令</button>
+              <button class="subnav-item" type="button" data-subview="backup">会话重置与备份</button>
             </div>
-          </aside>
+          </nav>
 
           <section class="panel-stage">
             <section class="panel view-panel active-panel" data-group-panel="sources" data-view-panel="libresearch">
@@ -136,7 +108,7 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.2-4.2M11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14Z" /></svg>
                 <h2>LibreSearch 自建搜索</h2>
               </div>
-              <p class="panel-note">内置的免费元搜索引擎，不消耗第三方额度，作为每次搜索的基础打底来源。</p>
+              <p class="panel-note">用于通用网页检索，不抓取正文。</p>
               <label class="field">
                 <span>内部搜索地址</span>
                 <input id="searchEndpoint" type="url" autocomplete="off" spellcheck="false" />
@@ -184,7 +156,7 @@
               </div>
               <p class="panel-note">把联网对话引擎封装成标准接口，直接输出带引用的结构化总结。</p>
               <div class="kv-list compact">
-                <div><span>上游开源项目</span><strong id="search2apiProjectUrl">https://github.com/lza6/Search-2api</strong></div>
+                <div><span>上游开源项目</span><strong id="search2apiProjectUrl">—</strong></div>
                 <div><span>反代出口</span><strong id="search2apiBaseUrl">-</strong></div>
                 <div><span>上游仓库状态</span><strong id="search2apiUpstreamState">尚未检查</strong></div>
                 <div><span>本机接口状态</span><strong id="search2apiRuntimeState">尚未检查</strong></div>
@@ -193,7 +165,6 @@
                 <span>内部对话接口地址</span>
                 <input id="searchShEndpoint" type="url" autocomplete="off" spellcheck="false" />
               </label>
-              <p class="inline-hint">访问密钥与 Cookie 请到「密钥总览」统一查看或修改。</p>
               <div class="test-row">
                 <span class="inline-hint" id="search2apiStatusHint">可一键检查上游版本和内部接口连通性</span>
                 <button class="soft-button" id="auditSearch2api" type="button">
@@ -206,20 +177,21 @@
             <section class="panel view-panel" data-group-panel="fusion" data-view-panel="keys" hidden>
               <div class="panel-title">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 11V8a5 5 0 0 1 10 0v3M6 11h12v10H6z" /></svg>
-                <h2>密钥总览</h2>
+                <h2>全部密钥速览</h2>
               </div>
-              <p class="panel-note">所有搜索源的密钥和接口地址都在这里集中管理。点「查看」可核对当前值，输入框留空代表不改动；保存时默认同步写回云端密钥，重启服务也不会丢失。</p>
+              <p class="panel-note">渠道密钥请到各自工作区修改。这里可以查看各项配置状态。</p>
               <div class="key-status-grid" id="keyStatusGrid"></div>
+              <p class="field-note">默认只显示遮罩；每次只查看一项。代理设置仅在这里单独修改。</p>
               <label class="check-row" id="keysWriteHfRow">
                 <input id="keysWriteHf" type="checkbox" checked />
-                <span>保存时同步写回 Hugging Face（重启后依然保留）</span>
+                <span>尝试同步到 Hugging Face</span>
               </label>
               <label class="field" id="keysHfTokenField">
                 <span>临时云端写回令牌</span>
                 <input id="keysHfToken" type="password" autocomplete="new-password" placeholder="仅在未预设云端写回令牌时临时粘贴" />
                 <small>只用于这一次同步，系统不会回显也不会记进日志。</small>
               </label>
-              <p class="hf-ready" id="keysHfReady" hidden>云端写回令牌已就绪，保存会自动持久化到 Hugging Face</p>
+              <p class="hf-ready" id="keysHfReady" hidden>已配置云端写回能力</p>
               <div class="test-row">
                 <span class="inline-hint" id="keyStatusHint">填完需要改动的项后点「保存修改」；代理或 Cookie 类环境变量需重启服务后生效。</span>
                 <div class="btn-group">
@@ -243,9 +215,8 @@
               <p class="panel-note">负责把多个搜索源找回来的证据去重、核对并写成最终回答。支持任何兼容 OpenAI 的接口地址。</p>
               <label class="field span-2">
                 <span>接口地址（需带 /v1）</span>
-                <input id="grokApiUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://oct.agent-ai.vip/v1" />
+                <input id="grokApiUrl" type="url" autocomplete="off" spellcheck="false" placeholder="填写兼容接口地址" />
               </label>
-              <p class="inline-hint span-2">访问密钥请到「密钥总览」查看或更换。</p>
               <p class="inline-hint span-2 env-lock-banner" id="grokEnvLock" hidden></p>
               <label class="field span-2">
                 <span>模型优先级（英文逗号分隔）</span>
@@ -277,14 +248,14 @@
               </div>
               <label class="check-row span-2">
                 <input id="syncGrokHfSecrets" type="checkbox" checked />
-                <span>保存时把接口地址和模型顺序同步写回 Hugging Face 环境变量，防止重启被旧值盖掉</span>
+                <span>尝试把支持的更改写回托管平台</span>
               </label>
               <label class="field span-2" id="grokHfTokenField">
                 <span>临时云端写回令牌</span>
                 <input id="grokHfToken" type="password" autocomplete="new-password" placeholder="仅在未预设云端写回令牌时临时粘贴" />
                 <small>只用于本次同步，不留存不打日志。</small>
               </label>
-              <p class="hf-ready span-2" id="grokHfReady" hidden>云端写回令牌已就绪，保存会自动同步到 Hugging Face</p>
+              <p class="hf-ready span-2" id="grokHfReady" hidden>已配置云端写回能力</p>
               <div class="test-row span-2">
                 <span class="inline-hint" id="grokInlineHint">可先拉取网关可用模型，再发一次真实对话测试连通性</span>
                 <div class="btn-group">
@@ -311,7 +282,7 @@
                 <textarea id="grokSystemPrompt" spellcheck="false" rows="12"></textarea>
               </label>
               <div class="test-row">
-                <span class="inline-hint">修改后记得点右下角「保存设置」生效。</span>
+                <span class="inline-hint">修改后点「保存汇总提示词」。</span>
                 <button class="soft-button" id="resetGrokPrompt" type="button">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5" /></svg>
                   恢复默认提示词
@@ -358,16 +329,16 @@
                   <input id="tavilyApiUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.tavily.com" />
                   <small>使用官方地址时不用改动；自建中转站可在此替换。</small>
                 </label>
-                <p class="inline-hint">Tavily REST Key 请到「密钥总览」查看或修改。</p>
+                <p class="inline-hint">在本页下方「凭据」区查看或更换官方接口密钥。</p>
               </div>
 
               <div class="provider-panel span-2" data-tavily-provider-panel="mcp" hidden>
                 <label class="field">
                   <span>MCP 网关地址</span>
-                  <input id="tavilyMcpUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://tavily.ivanli.cc/mcp" />
+                  <input id="tavilyMcpUrl" type="url" autocomplete="off" spellcheck="false" placeholder="填写转接服务地址" />
                   <small>填写支持 Streamable HTTP 的 Tavily MCP 地址。</small>
                 </label>
-                <p class="inline-hint">MCP 访问令牌请到「密钥总览」查看或修改。</p>
+                <p class="inline-hint">在本页下方「凭据」区查看或更换转接服务令牌。</p>
                 <div class="field-grid span-2">
                   <label class="field">
                     <span>搜索工具名（可选）</span>
@@ -390,12 +361,11 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 6 12h5l-1 10 8-12h-5l0-8Z" /></svg>
                 <h2>Firecrawl 抓取兜底</h2>
               </div>
-              <p class="panel-note">当 Tavily 抓不到网页正文时，自动切到 Firecrawl 顶上，保证长文抽取不断档。</p>
+              <p class="panel-note">用于抓取正文，不是搜索引擎。</p>
               <label class="field">
                 <span>接口地址</span>
                 <input id="firecrawlApiUrl" type="url" autocomplete="off" spellcheck="false" />
               </label>
-              <p class="inline-hint">Firecrawl API Key 请到「密钥总览」查看或修改。</p>
             </section>
 
             <section class="panel view-panel" data-group-panel="fusion" data-view-panel="perplexity" hidden>
@@ -403,7 +373,7 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 4v5l4 2" /></svg>
                 <h2>Perplexity 问答源</h2>
               </div>
-              <p class="panel-note">通过内置纯协议模块接入 Perplexity（无浏览器，合规安全）。支持新版滚动登录 Cookie 与老版双 Cookie，保存后自动热更新并同步云端。</p>
+              <p class="panel-note">用于带来源的问答；登录凭据过期后需更新。</p>
 
               <label class="field span-2">
                 <span>默认模型</span>
@@ -412,13 +382,7 @@
                 </select>
                 <small>日常检索推荐保持默认；深度研究模式耗时较长，容易撞客户端超时。</small>
               </label>
-              <div class="test-row">
-                <span class="inline-hint" id="perplexityModelHint">选好模型后点右侧保存即可生效。</span>
-                <button class="primary-button" id="savePerplexityModel" type="button">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z" /><path d="M17 21v-8H7v8M7 3v5h8" /></svg>
-                  保存模型
-                </button>
-              </div>
+              <p class="inline-hint" id="perplexityModelHint" role="status">选择模型后点「保存本渠道修改」。</p>
 
               <div class="kv-list compact">
                 <div><span>登录凭据状态</span><strong id="perplexityCookieState">-</strong></div>
@@ -430,10 +394,10 @@
                 <small>支持填入传统 csrf_token + session_token，或新版 cookies 对象（推荐两者同时保留）。已保存的明文不会回显。</small>
               </label>
               <div class="test-row">
-                <span class="inline-hint" id="perplexityCookieHint">保存后会同步写入云端密钥，并尝试直接热更新当前服务。</span>
+                <span class="inline-hint" id="perplexityCookieHint">需要云端写回配置；是否热更新以返回结果为准。</span>
                 <button class="primary-button" id="savePerplexityCookie" type="button">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z" /><path d="M17 21v-8H7v8M7 3v5h8" /></svg>
-                  保存并热更新
+                  保存账号凭据
                 </button>
               </div>
 
@@ -455,7 +419,7 @@
               <label class="field">
                 <span>接口地址</span>
                 <input id="serperApiUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://google.serper.dev" />
-                <small>默认 https://google.serper.dev，通常无需修改。密钥请到「密钥总览」管理。</small>
+                <small>默认 https://google.serper.dev，通常无需修改。</small>
               </label>
               <div class="kv-list compact">
                 <div><span>接入状态</span><strong id="serperConfiguredState">-</strong></div>
@@ -478,13 +442,13 @@
               <label class="field">
                 <span>接口地址</span>
                 <input id="exaApiUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.exa.ai" />
-                <small>默认 https://api.exa.ai，通常无需修改。密钥请到「密钥总览」管理。</small>
+                <small>默认 https://api.exa.ai，通常无需修改。</small>
               </label>
               <div class="kv-list compact">
                 <div><span>接入状态</span><strong id="exaConfiguredState">-</strong></div>
               </div>
               <div class="test-row">
-                <span class="inline-hint" id="exaTestHint">点击会真实发起一次语义检索（约 $0.007）来核验 Key。</span>
+                <span class="inline-hint" id="exaTestHint">点击会真实发起一次语义检索并消耗额度。</span>
                 <button class="soft-button" id="testExa" type="button">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M10.8 18a7.2 7.2 0 1 1 0-14.4 7.2 7.2 0 0 1 0 14.4Z" /></svg>
                   实测连通
@@ -494,18 +458,29 @@
 
             <section class="panel view-panel" data-group-panel="mcp" data-view-panel="full" hidden>
               <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M7 12h10M9 17h6" /></svg><h2>MCP 工具清单</h2></div>
-              <p class="panel-note">对外统一只开放 6 个精简工具。你提问时，服务端会自动并发调度已启用的全部 8 个来源，去重交叉核对后再交给 Grok 汇总。</p>
-              <div class="kv-list compact">
-                <div><span>接入地址</span><strong>/mcp（Streamable HTTP）</strong></div>
-                <div><span>检索与抓取</span><strong>smart_research / smart_fetch / web_map</strong></div>
-                <div><span>状态与模型</span><strong>fusion_status / fusion_config / fusion_switch_model</strong></div>
-                <div><span>当前工具数</span><strong>6 个</strong></div>
-              </div>
+              <p class="panel-note">在支持 Streamable HTTP 的客户端中添加以下地址。启用访问保护时，在客户端单独配置令牌。</p>
+              <div class="test-row"><code id="clientMcpUrl">/mcp</code><button class="soft-button" id="copyMcpUrl" type="button">复制接入地址</button></div>
+              <ul class="tool-list">
+                <li><code>smart_research</code>：多渠道检索并整理证据，可按需汇总。</li>
+                <li><code>smart_fetch</code>：提取指定网页的正文。</li>
+                <li><code>web_map</code>：查找站点结构和链接。</li>
+                <li><code>fusion_status</code>：查看渠道状态。</li>
+                <li><code>fusion_config</code>：查看融合配置。</li>
+                <li><code>fusion_switch_model</code>：切换 Grok 模型。</li>
+              </ul>
+              <div id="mcpCredential"></div>
+            </section>
+
+            <section class="panel view-panel" data-group-panel="access" data-view-panel="saving" hidden>
+              <div class="panel-title"><h2>保存与运行说明</h2></div>
+              <p>普通设置在服务确认后生效；重启是否保留取决于有效配置和实际写回结果。只在启动时读取的设置，须等云端确认写入后再重启服务。</p>
+              <p id="persistenceStatus" role="status">尚未读取备份与写回能力。</p>
+              <details class="admin-details" id="advancedDiagnostics"><summary>高级诊断信息</summary></details>
             </section>
 
             <section class="panel view-panel" data-group-panel="deploy" data-view-panel="docker" hidden>
               <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16v10H4zM8 7V4h8v3M8 17v3M16 17v3" /></svg><h2>容器运行环境</h2></div>
-              <p class="panel-note">当前控制台与搜索编排服务运行在统一容器内，运行时配置会随云端备份持久化。</p>
+              <p class="panel-note">此处仅显示当前运行环境，不代表远程备份已成功。</p>
               <div class="kv-list compact">
                 <div><span>运行时配置文件</span><strong id="configPathMirror">读取中</strong></div>
                 <div><span>主服务进程</span><strong>Node.js (FusionSearch 编排与反代网关)</strong></div>
@@ -514,7 +489,7 @@
 
             <section class="panel view-panel" data-group-panel="deploy" data-view-panel="hf" hidden>
               <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 8l8 5 8-5-8-5ZM4 14l8 5 8-5" /></svg><h2>Hugging Face 托管信息</h2></div>
-              <p class="panel-note">这里展示当前容器识别到的云端 Space 信息；涉及新镜像生效需要走 Factory Reboot。</p>
+              <p class="panel-note">这里展示当前服务识别到的托管环境，仅供诊断。</p>
               <div class="kv-list compact">
                 <div><span>所属 Space</span><strong id="hfSpaceIdState">读取中</strong></div>
                 <div><span>密钥自动写回</span><strong id="hfCanWriteState">读取中</strong></div>
@@ -533,8 +508,13 @@
             </section>
 
             <section class="panel view-panel" data-group-panel="security" data-view-panel="session" hidden>
-              <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5c0 4.5 3 8.5 7 10 4-1.5 7-5.5 7-10V6l-7-3Z" /></svg><h2>登录与会话安全</h2></div>
-              <p class="panel-note">修改管理口令或 MCP 令牌请去「密钥总览」。本页负责让全部历史登录失效，或打开环境变量备份页。</p>
+              <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5c0 4.5 3 8.5 7 10 4-1.5 7-5.5 7-10V6l-7-3Z" /></svg><h2>管理口令</h2></div>
+              <p class="panel-note">更换管理口令会让所有已登录的浏览器退出，包括当前页面。</p>
+              <div id="adminCredential"></div>
+            </section>
+
+            <section class="panel view-panel" data-group-panel="security" data-view-panel="backup" hidden>
+              <div class="panel-title"><h2>离线备份与会话重置</h2></div>
               <div class="kv-list compact">
                 <div><span>后台登录保护</span><strong id="adminAuthState">-</strong></div>
                 <div><span>MCP 令牌保护</span><strong id="mcpAuthState">-</strong></div>
@@ -546,7 +526,7 @@
               </label>
               <label class="check-row">
                 <input id="syncSecurityHfSecrets" type="checkbox" checked />
-                <span>同步写回 Hugging Face（重启后同样生效）</span>
+                <span>同时尝试写回 Hugging Face</span>
               </label>
               <label class="field" id="securityHfTokenField">
                 <span>临时云端写回令牌</span>
@@ -560,27 +540,26 @@
                   重置全部会话
                 </button>
               </div>
-              <div class="test-row" style="margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line-soft);">
-                <span class="inline-hint">需要一次导出当前全部环境变量（.env 格式）做离线备份？</span>
-                <a class="soft-button" href="/api/admin/env-page" target="_blank" rel="noopener">打开密钥导出页</a>
-              </div>
+              <h3 class="section-divider-title">离线备份</h3>
+              <p>导出页单独打开，含明文密钥等敏感信息。只在可信设备上打开和保存，不要分享导出内容。</p>
+              <a class="soft-button" href="/api/admin/env-page" target="_blank" rel="noopener noreferrer">打开受保护的密钥导出页</a>
             </section>
 
             <section class="panel view-panel" data-group-panel="tests" data-view-panel="libresearch-test" hidden>
               <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M10.8 18a7.2 7.2 0 1 1 0-14.4 7.2 7.2 0 0 1 0 14.4Z" /></svg><h2>LibreSearch 实测</h2></div>
-              <p class="panel-note">输入任意关键词，检验内置免费搜索能否正常返回网页列表。</p>
+              <p class="panel-note">使用已保存的连接地址和默认筛选条件发起一次搜索。</p>
+              <label class="check-row"><input id="testLibreFilters" type="checkbox" /><span>仅本次使用配置栏的筛选条件（不保存）</span></label>
               <div class="test-row">
-                <input id="testQuery" type="text" value="test" autocomplete="off" />
+                <input id="testQuery" type="text" placeholder="输入检索关键词" autocomplete="off" />
                 <button class="primary-button" id="testSearch" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M10.8 18a7.2 7.2 0 1 1 0-14.4 7.2 7.2 0 0 1 0 14.4Z" /></svg>开始搜索</button>
               </div>
-              <pre id="testOutput" class="output">点击上方按钮后，这里会显示实时测试结果。</pre>
             </section>
 
             <section class="panel view-panel" data-group-panel="tests" data-view-panel="search2api-test" hidden>
               <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8h10M7 12h7M21 12c0 4.4-4 8-9 8a10 10 0 0 1-4-.8L3 20l1.2-4A7.2 7.2 0 0 1 3 12c0-4.4 4-8 9-8s9 3.6 9 8Z" /></svg><h2>Search-2api 实测</h2></div>
               <p class="panel-note">发一条短问题测试对话检索，也可以一键核对接口健康状况。</p>
               <div class="test-row">
-                <input id="testPrompt" type="text" value="一句话介绍 Node.js" autocomplete="off" />
+                <input id="testPrompt" type="text" placeholder="输入测试问题" autocomplete="off" />
                 <button class="primary-button" id="testSearchSh" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8h10M7 12h7M21 12c0 4.4-4 8-9 8a10 10 0 0 1-4-.8L3 20l1.2-4A7.2 7.2 0 0 1 3 12c0-4.4 4-8 9-8s9 3.6 9 8Z" /></svg>发起对话</button>
               </div>
               <div class="test-row">
@@ -591,9 +570,10 @@
 
             <section class="panel view-panel" data-group-panel="tests" data-view-panel="grok-test" hidden>
               <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM17 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM12 22a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM8.5 7l2.5 9M15.5 7 13 16M10 5h4" /></svg><h2>Grok 实测</h2></div>
-              <p class="panel-note">用当前配置的接口地址、模型顺序和系统提示词发一次真实请求。</p>
+              <p class="panel-note">默认使用已保存的接口地址、模型顺序和提示词。</p>
+              <label class="check-row"><input id="testGrokOverride" type="checkbox" /><span>仅本次使用配置栏的模型顺序（不保存）</span></label>
               <div class="test-row">
-                <input id="testGrokQuery" type="text" value="一句话总结 Node.js 22 LTS 的状态" autocomplete="off" />
+                <input id="testGrokQuery" type="text" placeholder="输入测试问题" autocomplete="off" />
                 <button class="primary-button" id="testGrokFromPreview" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M4 8h16M6 16h12" /></svg>测试 Grok</button>
               </div>
               <div class="test-row">
@@ -606,15 +586,15 @@
               <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 4-8 4-8-4 8-4ZM4 12l8 4 8-4M4 17l8 4 8-4" /></svg><h2>Tavily 实测</h2></div>
               <p class="panel-note">分别测试搜索、抓正文、探站点地图三项能力，官方接口与第三方网关都走这里。</p>
               <div class="test-row">
-                <input id="testTavilyQuery" type="text" value="latest AI search news" autocomplete="off" />
+                <input id="testTavilyQuery" type="text" placeholder="输入检索关键词" autocomplete="off" />
                 <button class="primary-button" id="testTavilySearch" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M10.8 18a7.2 7.2 0 1 1 0-14.4 7.2 7.2 0 0 1 0 14.4Z" /></svg>搜索测试</button>
               </div>
               <div class="test-row">
-                <input id="testFetchUrl" type="url" value="https://example.com" autocomplete="off" />
+                <input id="testFetchUrl" type="url" placeholder="输入正文网址" autocomplete="off" />
                 <button class="soft-button" id="testTavilyFetch" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h10M4 17h7" /></svg>正文抽取</button>
               </div>
               <div class="test-row">
-                <input id="testMapUrl" type="url" value="https://example.com" autocomplete="off" />
+                <input id="testMapUrl" type="url" placeholder="输入站点网址" autocomplete="off" />
                 <button class="soft-button" id="testFusionMap" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v6H6zM6 14h5v6H6zM13 14h5v6h-5z" /></svg>站点地图</button>
               </div>
             </section>
@@ -623,16 +603,17 @@
               <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 6 12h5l-1 10 8-12h-5l0-8Z" /></svg><h2>Firecrawl 实测</h2></div>
               <p class="panel-note">测试网页抓取兜底通道是否能把指定网址转成干净正文。</p>
               <div class="test-row">
-                <input id="testFirecrawlUrl" type="url" value="https://example.com" autocomplete="off" />
+                <input id="testFirecrawlUrl" type="url" placeholder="输入正文网址" autocomplete="off" />
                 <button class="primary-button" id="testFirecrawlFetch" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 6 12h5l-1 10 8-12h-5l0-8Z" /></svg>抓取网页</button>
               </div>
             </section>
 
             <section class="panel view-panel" data-group-panel="tests" data-view-panel="perplexity-test" hidden>
               <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 4v5l4 2" /></svg><h2>Perplexity 实测</h2></div>
-              <p class="panel-note">输入问题直接实测 Perplexity 账号登录态与回答质量，自动识别登录失效提示。</p>
+              <p class="panel-note">输入问题以实测账号登录态与回答质量。</p>
+              <label class="check-row"><input id="testPerplexityOverride" type="checkbox" /><span>仅本次使用配置栏选择的模型（不保存）</span></label>
               <div class="test-row">
-                <input id="testPerplexityQuery" type="text" value="who founded Tesla" autocomplete="off" />
+                <input id="testPerplexityQuery" type="text" placeholder="输入测试问题" autocomplete="off" />
                 <button class="primary-button" id="testPerplexityFromTests" type="button">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M10.8 18a7.2 7.2 0 1 1 0-14.4 7.2 7.2 0 0 1 0 14.4Z" /></svg>
                   实测连通
@@ -645,7 +626,7 @@
               <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M10.8 18a7.2 7.2 0 1 1 0-14.4 7.2 7.2 0 0 1 0 14.4Z" /></svg><h2>Serper 实测</h2></div>
               <p class="panel-note">发起一次真实的 Google 搜索测试（消耗 1 次额度），核验密钥和余量。</p>
               <div class="test-row">
-                <input id="testSerperQuery" type="text" value="latest AI search news" autocomplete="off" />
+                <input id="testSerperQuery" type="text" placeholder="输入检索关键词" autocomplete="off" />
                 <button class="primary-button" id="testSerperFromTests" type="button">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M10.8 18a7.2 7.2 0 1 1 0-14.4 7.2 7.2 0 0 1 0 14.4Z" /></svg>
                   实测连通
@@ -656,9 +637,9 @@
 
             <section class="panel view-panel" data-group-panel="tests" data-view-panel="exa-test" hidden>
               <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M10.8 18a7.2 7.2 0 1 1 0-14.4 7.2 7.2 0 0 1 0 14.4Z" /></svg><h2>Exa 实测</h2></div>
-              <p class="panel-note">发起一次真实的语义检索测试（约 $0.007），核验密钥和余量。</p>
+              <p class="panel-note">发起一次真实的语义检索，会消耗额度。</p>
               <div class="test-row">
-                <input id="testExaQuery" type="text" value="latest AI search news" autocomplete="off" />
+                <input id="testExaQuery" type="text" placeholder="输入检索关键词" autocomplete="off" />
                 <button class="primary-button" id="testExaFromTests" type="button">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M10.8 18a7.2 7.2 0 1 1 0-14.4 7.2 7.2 0 0 1 0 14.4Z" /></svg>
                   实测连通
@@ -672,16 +653,16 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V5M4 19h16M8 16v-5M12 16V8M16 16v-3" /></svg>
                 <h2>8 源健康看板</h2>
               </div>
-              <p class="panel-note">实时汇总 8 个搜索与汇总通道的可用状态。下方每个小竖条代表最近一次调用或体检记录（最多保留 48 条）。为避免触发风控和浪费计费额度，Tavily、Firecrawl、Serper、Exa 在主动体检时只核对配置，不消耗额度；如需真发请求验证，可点对应卡片的「去测试」。</p>
-              <div class="monitor-head">
-                <div class="monitor-kpi">
-                  <strong id="monitoringCount">8</strong>
-                  <span id="monitoringHeadline">正在守护的搜索通道</span>
-                </div>
-                <div class="monitor-summary">
-                  <div class="monitor-bars" id="monitorBars"></div>
-                  <div class="monitor-legend" id="monitoringHint">正在读取最近状态…</div>
-                </div>
+              <p class="panel-note">最近 48 条刻度来自调用或体检。Tavily、Firecrawl、Serper、Exa 的体检只核对配置，不扣调用额度。如果记录无法区分配置检查与实测，可用率显示为未知。</p>
+              <dl class="monitor-kpis">
+                <div><dt id="monitoringHeadline">渠道总数</dt><dd id="monitoringCount">—</dd></div>
+                <div><dt>已配置</dt><dd id="monitoringConfigured">—</dd></div>
+                <div><dt>尚无记录</dt><dd id="monitoringUnchecked">—</dd></div>
+                <div><dt>未启用</dt><dd id="monitoringDisabled">—</dd></div>
+              </dl>
+              <div class="monitor-summary">
+                <div class="monitor-bars" id="monitorBars" aria-label="渠道状态快捷定位"></div>
+                <div class="monitor-legend" id="monitoringHint">尚未读取最近状态。</div>
               </div>
               <div class="monitor-actions">
                 <div class="monitor-legend-keys" aria-label="图例说明">
@@ -689,6 +670,7 @@
                   <span><i class="legend-dot warning"></i>待确认</span>
                   <span><i class="legend-dot down"></i>异常</span>
                   <span><i class="legend-dot paused"></i>未启用</span>
+                  <span><i class="legend-dot warning"></i>暂停重试</span>
                 </div>
                 <div class="btn-group">
                   <button class="soft-button" id="refreshMonitoring" type="button">
@@ -701,6 +683,7 @@
                   </button>
                 </div>
               </div>
+              <div class="monitor-table-head" aria-hidden="true"><span>渠道</span><span>定位</span><span>近 48 条记录</span><span>可用率</span><span>说明</span><span>操作</span></div>
               <div class="monitor-table" id="monitoringServices"></div>
             </section>
 
@@ -729,10 +712,8 @@
                 <h2>运行日志</h2>
               </div>
               <p class="panel-note">按级别或模块筛选最近运行日志，方便排查接口报错和密钥同步情况。</p>
-              <div class="kv-list compact">
-                <div><span>日志文件</span><strong id="logFilePath">-</strong></div>
-                <div><span>当前显示条数</span><strong id="logCount">-</strong></div>
-              </div>
+              <p>当前显示 <strong id="logCount">-</strong> 条</p>
+              <details class="admin-details"><summary>日志文件位置</summary><code id="logFilePath">-</code></details>
               <div class="log-toolbar">
                 <label class="field">
                   <span>日志级别</span>
@@ -746,7 +727,7 @@
                 </label>
                 <label class="field">
                   <span>模块关键词</span>
-                  <input id="logScope" type="text" autocomplete="off" placeholder="如 monitoring / perplexity / hf-secrets" />
+                  <input id="logScope" type="text" autocomplete="off" placeholder="如 monitoring 或 perplexity" />
                 </label>
                 <label class="field">
                   <span>读取条数</span>
@@ -762,17 +743,6 @@
           </section>
         </main>
       </div>
-    </div>
-
-    <div class="save-bar" hidden>
-      <div>
-        <strong>基础与渠道设置</strong>
-        <span id="saveHint">改动网址、模型或默认搜索参数后点右侧保存。</span>
-      </div>
-      <button class="primary-button" id="saveConfig" type="button">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z" /><path d="M17 21v-8H7v8M7 3v5h8" /></svg>
-        保存设置
-      </button>
     </div>
 
     <div class="toast-host" id="toastHost" aria-live="polite"></div>

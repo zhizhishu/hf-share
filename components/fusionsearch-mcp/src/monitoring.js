@@ -3,6 +3,8 @@ import { fetchAvailableModels, getFusionPublicConfig, resolveFusionConfig, execu
 import { getSerperPublicConfig } from './serperClient.js';
 import { getExaPublicConfig } from './exaClient.js';
 import { logEvent } from './logger.js';
+import { defaultProviderHealth, computeProviderFingerprint, describeProviderFailure, sanitizeErrorMessage } from './providerHealth.js';
+import { getProviderProfile } from './providerProfiles.js';
 
 const MONITORED_SERVICES = [
   { id: 'libresearch', name: 'LibreSearch', type: '自建元搜索' },
@@ -36,7 +38,7 @@ export function createMonitoringState() {
   return {
     record(serviceId, event = {}) {
       const service = MONITORED_SERVICES.find((item) => item.id === serviceId);
-      if (!service) return null;
+      if (!service || event.status === 'cancelled' || event.errorType === 'cancelled') return null;
       const normalized = normalizeMonitorEvent(serviceId, event);
       events.set(serviceId, normalized);
       // Append to history ring and truncate to MAX_HISTORY.
@@ -145,7 +147,14 @@ export function buildKeyReveal(config = {}) {
   };
 }
 
-export function buildMonitoringSnapshot(config = {}, monitor = createMonitoringState()) {
+// SmartSearch v2 契约 §4：第三个参数 healthStore 默认全局单例，调用方（含测试）可注入
+// 独立 store。每个 service 额外附带：
+//   profile   —— 渠道画像子集 { role, goodForZh, notGoodForZh, billed, fields }
+//   cooldown  —— healthStore.getCooldown(id, fingerprint) 的完整冷却状态
+//   inCooldown—— Boolean 快捷标志（兼容旧 status 字段，不改原语义）
+//   errorType —— 最近一次事件若带 errorType 则透出，否则 null
+// 处于冷却中且非 paused 时，在 message 末尾追加人类可读的冷却说明（status 保持原值兼容）。
+export function buildMonitoringSnapshot(config = {}, monitor = createMonitoringState(), healthStore = defaultProviderHealth) {
   const keyStatus = buildKeyStatus(config);
   const fusion = getFusionPublicConfig(config);
   const services = MONITORED_SERVICES.map((service) => {
@@ -159,6 +168,22 @@ export function buildMonitoringSnapshot(config = {}, monitor = createMonitoringS
       message = `状态已过期(${formatStaleAge(lastTs)}前的${last.status === 'up' ? '成功' : '失败'}记录),等待下次真实调用刷新`;
     }
     const hist = monitor.getHistory(service.id);
+    const profile = getProviderProfile(service.id);
+    // 冷却查询做防御性兜底：指纹计算/存储异常绝不应拖垮整个监控快照。
+    let cooldown = null;
+    try {
+      cooldown = healthStore && typeof healthStore.getCooldown === 'function'
+        ? healthStore.getCooldown(service.id, computeProviderFingerprint(service.id, config))
+        : null;
+    } catch {
+      cooldown = null;
+    }
+    const inCooldown = Boolean(cooldown?.inCooldown);
+    if (inCooldown && status !== 'paused') {
+      const remainingSec = Math.max(1, Math.ceil((cooldown?.remainingMs || 0) / 1000));
+      const typePart = cooldown?.errorType ? `，类型 ${cooldown.errorType}` : '';
+      message = `${message}；冷却中（剩余约 ${remainingSec} 秒${typePart}，期间自动跳过该源）`;
+    }
     return {
       ...service,
       configured,
@@ -169,7 +194,19 @@ export function buildMonitoringSnapshot(config = {}, monitor = createMonitoringS
       checkedAt: last?.checkedAt ?? null,
       source: last?.source || (configured ? 'config' : 'config-missing'),
       history: hist,
-      uptime24h: computeUptime24h(hist)
+      uptime24h: computeUptime24h(hist),
+      profile: profile
+        ? {
+            role: profile.role,
+            goodForZh: profile.goodForZh,
+            notGoodForZh: profile.notGoodForZh,
+            billed: profile.billed,
+            fields: profile.fields
+          }
+        : null,
+      cooldown,
+      inCooldown,
+      errorType: typeof last?.errorType === 'string' && last.errorType ? last.errorType : null
     };
   });
   const counts = services.reduce((acc, service) => {
@@ -231,10 +268,15 @@ function normalizeMonitorEvent(serviceId, event) {
   return {
     serviceId,
     status: normalizeStatus(status),
-    message: event.message || (event.ok ? '最近调用成功' : '最近调用失败'),
+    message: event.error != null
+      ? describeProviderFailure(event.error)
+      : sanitizeErrorMessage(event.message) || (event.ok ? '最近调用成功' : '最近调用失败'),
     responseTimeMs: Number.isFinite(event.responseTimeMs) ? Math.max(0, Math.round(event.responseTimeMs)) : null,
     checkedAt: event.checkedAt || new Date().toISOString(),
-    source: event.source || 'runtime'
+    source: event.source || 'runtime',
+    // SmartSearch v2：分类后的错误类型（auth_error/rate_limited/...）随事件透传，便于前端
+    // 分辨"钥匙坏了"还是"暂时限流"。纯新增字段，老事件没有它时为 null，向后兼容。
+    errorType: typeof event.errorType === 'string' && event.errorType ? event.errorType.slice(0, 80) : null
   };
 }
 
@@ -298,7 +340,7 @@ async function probeLibreSearch(config, monitor) {
   } catch (error) {
     monitor.record('libresearch', {
       ok: false,
-      message: error instanceof Error ? error.message : String(error),
+      error,
       responseTimeMs: Date.now() - startedAt,
       source: 'probe'
     });
@@ -325,7 +367,7 @@ async function probeSearch2Api(config, monitor) {
   } catch (error) {
     monitor.record('search2api', {
       ok: false,
-      message: error instanceof Error ? error.message : String(error),
+      error,
       responseTimeMs: Date.now() - startedAt,
       source: 'probe'
     });
@@ -350,7 +392,7 @@ async function probeGrok(config, monitor) {
   } catch (error) {
     monitor.record('grok', {
       ok: false,
-      message: error instanceof Error ? error.message : String(error),
+      error,
       responseTimeMs: Date.now() - startedAt,
       source: 'probe'
     });
@@ -424,7 +466,7 @@ async function probePerplexity(config, monitor) {
     } catch (fallbackError) {
       monitor.record('perplexity', {
         status: 'warning',
-        message: `Perplexity 探针未到达（${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}）`,
+        message: `Perplexity 探针未到达；${describeProviderFailure(fallbackError)}`,
         responseTimeMs: Date.now() - startedAt,
         source: 'probe'
       });
@@ -542,7 +584,9 @@ function resolveSource(envNames, configValue) {
   return configValue ? 'runtime' : 'missing';
 }
 
-function maskSecret(value) {
+// 导出给 app.js 的统一 providers 视图复用同一套脱敏规则（前缀+****+后缀），
+// 避免各渠道密钥卡片出现第二种遮罩格式。绝不返回明文。
+export function maskSecret(value) {
   const normalized = String(value).trim();
   if (!normalized) return '';
   if (normalized.length <= 8) return '*'.repeat(Math.min(normalized.length, 8));

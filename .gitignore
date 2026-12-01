@@ -37,12 +37,14 @@ LOCAL_ACCESS_PASSWORD.txt
 /.claude/
 /PROJECT_ID.md
 /AGENTS.md
+/components/*/AGENTS.md
 /CLAUDE.md
 /PROJECT_CONTEXT.md
 /TASK.md
 /LOG.md
 /LOG.archive.md
 /PROJECT_MAP.md
+/PROJECT_MAP.md.bak-*
 /HF_MIGRATION_PLAN.md
 /HF_SPACE_CONSOLIDATION_PLAN.md
 /_mem_audit_status.json

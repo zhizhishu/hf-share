@@ -79,6 +79,11 @@ jobs:
                   print(f"{key}={value}", file=output)
           PY
 
+      - name: Record build timestamp
+        id: build_meta
+        shell: bash
+        run: printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
@@ -92,6 +97,8 @@ jobs:
           cache-to: type=gha,mode=max
           build-args: |
             ICLOUD_HME_SHA=${{ steps.revisions.outputs.ICLOUD_HME_SHA }}
+            APP_GIT_SHA=${{ github.sha }}
+            APP_BUILT_AT=${{ steps.build_meta.outputs.built_at }}
           # PAT 走 BuildKit secret（id=icloud_hme_pat），不进 build-args/provenance。
           secrets: |
             "icloud_hme_pat=${{ secrets.ICLOUD_HME_PAT }}"

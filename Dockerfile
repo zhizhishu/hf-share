@@ -232,6 +232,14 @@ RUN mkdir -p /opt/app/data \
     && rm -f /opt/app/scripts/rebrand.js /opt/app/scripts/frontend-subpath.js \
     && git_entries="$(find /app /opt/app -name .git -print -quit)" && test -z "$git_entries"
 
+# Build metadata is set after expensive layers to preserve their caches.
+ARG APP_GIT_SHA=dev
+ARG ICLOUD_HME_SHA=unknown
+ARG APP_BUILT_AT=unknown
+ENV APP_GIT_SHA=${APP_GIT_SHA} \
+    ICLOUD_HME_SHA=${ICLOUD_HME_SHA} \
+    APP_BUILT_AT=${APP_BUILT_AT}
+
 # 容器内端口表：
 #   fusion node :3000(对外) / clawemail :3100(内部,/clawemail) / icloud-hme :8081(内部,直连) /
 #   CloudSpace 网关 :7861(内部,/cloudspace) / core :3200 / Cirrus :9876 / Stratus :9100+9101 /

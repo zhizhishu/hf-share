@@ -37,7 +37,8 @@ export function buildEvidencePipeline({
       title: block.title || block.provider || `Evidence ${index + 1}`,
       provider: block.provider || 'evidence',
       content: block.content || block.text || String(block || ''),
-      description: block.description || ''
+      description: block.description || '',
+      quality: block.quality
     })),
     { queryTokens }
   );
@@ -167,6 +168,7 @@ function normalizeEvidenceItem(provider, item, index, options) {
   ).slice(0, MAX_DESCRIPTION_LENGTH);
   const content = cleanText(item?.content || item?.text || '').slice(0, MAX_CONTENT_LENGTH);
   const fetched = Boolean(options.fetched || item?.fetched || item?.provider === 'fetch');
+  const quality = item?.quality === 'suspect' ? 'suspect' : undefined;
   const normalizedUrl = normalizeUrlKey(url);
   const idSeed = normalizedUrl || normalizeTitleKey(title) || `${rawProvider}-${index}`;
   const queryTokens = options?.queryTokens;
@@ -188,7 +190,8 @@ function normalizeEvidenceItem(provider, item, index, options) {
     description,
     content,
     relevance,
-    score: scoreEvidence({ signals, matchedProviders: [String(rawProvider || provider)], relevance }, queryTokens),
+    quality,
+    score: scoreEvidence({ signals, matchedProviders: [String(rawProvider || provider)], relevance, quality }, queryTokens),
     signals,
     matchedProviders: [String(rawProvider || provider)]
   };
@@ -237,6 +240,7 @@ function mergeInto(target, item) {
   if (!target.normalizedUrl && item.normalizedUrl) target.normalizedUrl = item.normalizedUrl;
   if (item.description.length > target.description.length) target.description = item.description;
   if (item.content.length > target.content.length) target.content = item.content;
+  if (item.quality === 'suspect') target.quality = 'suspect';
   target.signals = {
     hasUrl: target.signals.hasUrl || item.signals.hasUrl,
     hasTitle: target.signals.hasTitle || item.signals.hasTitle,
@@ -370,7 +374,9 @@ function scoreEvidence(item, queryTokens) {
   // 相关性乘数：完全无关 ×0.4、完全相关 ×1.3。此前纯结构分（长度/多源/抓取）
   // 会让"又长又无关"的内容稳压"短而准"的证据 —— 多源聚合出垃圾的主因之一。
   const relevance = item.relevance ?? computeRelevance(item, queryTokens);
-  return structural * (0.4 + 0.9 * relevance);
+  const finalScore = structural * (0.4 + 0.9 * relevance);
+  // 模型答案质检为 suspect 的证据不删除，但最终分固定降权到 0.35×。
+  return item.quality === 'suspect' ? finalScore * 0.35 : finalScore;
 }
 
 function formatTopCorroboration(topCorroboration = []) {
@@ -442,14 +448,25 @@ function titleSimilarity(left, right) {
   return union ? intersection / union : 0;
 }
 
-function tokenSet(value) {
+export function tokenSet(value) {
   const normalized = cleanText(value).toLowerCase();
-  const words = normalized.match(/[\p{L}\p{N}]+/gu) || [];
-  if (words.length > 1) return new Set(words);
-  const compact = normalized.replace(/\s+/gu, '');
-  const grams = [];
-  for (let index = 0; index < compact.length - 1; index += 1) {
-    grams.push(compact.slice(index, index + 2));
+  const tokens = new Set();
+  // 交替切出 CJK 连续字串与其他字母/数字词：中文/日文/韩文没有空格词边界，
+  // 只做整串匹配会让中文查询 relevance 恒为 0；因此 CJK run 发 2 字 bigram，
+  // Latin/数字仍保留原整词词法（docker 不会被切成 do/oc/ck/ke/er）。
+  const parts = normalized.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[\p{Script=Latin}\p{N}]+/gu) || [];
+  for (const part of parts) {
+    if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+$/u.test(part)) {
+      if (part.length === 1) {
+        tokens.add(part);
+        continue;
+      }
+      for (let index = 0; index < part.length - 1; index += 1) {
+        tokens.add(part.slice(index, index + 2));
+      }
+    } else {
+      tokens.add(part);
+    }
   }
-  return new Set(grams.length ? grams : [compact].filter(Boolean));
+  return tokens;
 }
