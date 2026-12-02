@@ -60,12 +60,12 @@ export function logEvent(level, scope, message, details = {}) {
   return entry;
 }
 
-export async function readLogEntries({ limit = DEFAULT_LIMIT, level = '', scope = '' } = {}) {
+export async function readLogEntries({ limit = DEFAULT_LIMIT, level = '', scope = '', q = '' } = {}) {
   configureLogger();
   await pendingWrite;
   const persisted = await readPersistedEntries().catch(() => []);
   const byId = new Map([...persisted, ...entries].map((entry) => [entry.id, entry]));
-  return select([...byId.values()].sort((a, b) => a.ts.localeCompare(b.ts)), limit, { level, scope }).reverse();
+  return select([...byId.values()].sort((a, b) => a.ts.localeCompare(b.ts)), limit, { level, scope, q }).reverse();
 }
 
 export function getLogFilePath() {
@@ -73,10 +73,17 @@ export function getLogFilePath() {
   return logFilePath;
 }
 
-function select(rows, limit, { level = '', scope = '' }) {
+export function matchesLogFilter(entry, { level = '', scope = '', q = '' } = {}) {
+  if ((level && level !== entry.level) || (scope && !entry.scope.includes(scope.toLowerCase()))) return false;
+  const words = q.trim().slice(0, 120).toLowerCase().split(/\s+/u).filter(Boolean);
+  if (!words.length) return true;
+  const fields = [entry.ts, entry.level, entry.scope, entry.message, ...Object.values(entry.details || {})].join(' ').toLowerCase();
+  return words.every(word => fields.includes(word));
+}
+
+function select(rows, limit, filters = {}) {
   const bounded = Math.min(Math.max(Number.parseInt(limit, 10) || DEFAULT_LIMIT, 1), MAX_MEMORY_ENTRIES);
-  const keyword = scope.toLowerCase();
-  return rows.filter((entry) => (!level || entry.level === level) && (!keyword || entry.scope.includes(keyword))).slice(-bounded);
+  return rows.filter(entry => matchesLogFilter(entry, filters)).slice(-bounded);
 }
 
 async function readPersistedEntries() {

@@ -960,6 +960,8 @@ function stopLiveLogs() {
   stream.source?.close();
   clearTimeout(stream.filterTimer);
   stream.viewer.replaceChildren();
+  stream.jump.hidden = true;
+  stream.unseen = 0;
   stream.state.textContent = '离线';
   stream.state.classList.remove('is-live');
   stream.pause.setAttribute('aria-pressed', 'false');
@@ -971,37 +973,86 @@ function setLogState(stream, message, connected = false) {
   stream.state.classList.toggle('is-live', connected);
 }
 
-function makeLogRow(entry, fresh) {
+function queryTokens(value) {
+  return value.trim().slice(0, 120).toLowerCase().split(/\s+/u).filter(Boolean);
+}
+
+function highlighted(tag, value, words) {
+  const node = make(tag);
+  if (!words.length) { node.textContent = value; return node; }
+  const pattern = words.map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  let offset = 0;
+  for (const match of value.matchAll(new RegExp(pattern, 'giu'))) {
+    node.append(document.createTextNode(value.slice(offset, match.index)), make('mark', match[0], 'log-hit'));
+    offset = match.index + match[0].length;
+  }
+  node.append(document.createTextNode(value.slice(offset)));
+  return node;
+}
+
+function makeLogRow(entry, fresh, words) {
   const row = make('article', '', fresh ? 'log-entry is-new' : 'log-entry');
+  row.dataset.level = entry.level;
+  row.dataset.ts = entry.ts;
   const header = make('div', '', 'log-entry-head');
-  header.append(make('span', entry.level || '未知'), make('strong', safeText(entry.scope || '应用', 80)), make('time', safeText(entry.ts, 80)));
+  header.append(highlighted('span', entry.level, words), highlighted('strong', safeText(entry.scope, 80), words), highlighted('time', entry.ts, words));
   const d = entry.details || {};
-  const details = [Object.hasOwn(providers, d.provider) ? providers[d.provider].name : d.provider === 'all' ? '全源' : '',
-    Object.hasOwn(probeActions, d.action) ? probeAction(d.action) : safeText(d.action, 40), Number.isFinite(d.responseTimeMs) ? `${d.responseTimeMs} ms` : ''].filter(Boolean).join(' · ');
-  row.append(header, make('p', safeText(entry.message, 240) || '无摘要'));
-  if (details) row.append(make('small', details));
+  const details = [providers[d.provider]?.name || (d.provider === 'all' ? '全源' : ''), d.action && probeAction(d.action), d.status, d.reason, d.httpStatus && `HTTP ${d.httpStatus}`, Number.isFinite(d.responseTimeMs) && `${d.responseTimeMs} ms`].filter(Boolean).join(' · ');
+  row.append(header, highlighted('p', safeText(entry.message, 240) || '无摘要', words));
+  if (details) row.append(highlighted('small', details, words));
   return row;
 }
 
+function updateJumpPill(stream) {
+  stream.jump.hidden = stream.viewer.scrollTop <= 32;
+  if (stream.jump.hidden) stream.unseen = 0;
+  stream.jump.textContent = stream.unseen ? `回到最新（+${stream.unseen} 条）` : '回到最新';
+}
+
+function syncLogViewState(stream) {
+  const count = stream.viewer.querySelectorAll('.log-entry').length;
+  if (!count && !stream.viewer.firstElementChild) stream.viewer.append(make('p', stream.query.value.trim() || stream.level.value || stream.scope.value.trim() ? '暂无匹配日志' : '暂无日志记录', 'log-empty'));
+  if (stream.kind === 'logs') text('logCount', String(count));
+  else stream.countNode.textContent = `${count} 条`;
+  updateJumpPill(stream);
+}
+
 function addLogRows(stream, entries, fresh = false) {
+  const viewer = stream.viewer;
+  viewer.querySelector('.log-empty')?.remove();
+  const words = queryTokens(stream.query.value);
+  const top = viewer.getBoundingClientRect().top;
+  const anchor = viewer.scrollTop > 32 && Array.from(viewer.children).find(el => el.getBoundingClientRect().bottom > top);
+  const oldY = anchor && anchor.getBoundingClientRect().top;
+  let added = 0;
   for (const entry of entries) {
     if (typeof entry?.id !== 'string' || stream.seen.has(entry.id) || (stream.level.value && entry.level !== stream.level.value)
-      || (stream.scope.value.trim() && !entry.scope.includes(stream.scope.value.trim().toLowerCase()))) continue;
+      || !entry.scope.includes(stream.scope.value.trim().toLowerCase())) continue;
+    const fields = [entry.ts, entry.level, entry.scope, entry.message, ...Object.values(entry.details || {})].join(' ').toLowerCase();
+    if (!words.every(word => fields.includes(word))) continue;
     stream.seen.add(entry.id);
     if (stream.seen.size > 600) stream.seen.delete(stream.seen.values().next().value);
     if (stream.clearedAt && entry.ts <= stream.clearedAt && !fresh) continue;
-    stream.viewer.prepend(makeLogRow(entry, fresh));
+    const row = makeLogRow(entry, fresh, words);
+    const before = Array.from(viewer.children).find(el => el.dataset.ts <= entry.ts);
+    viewer.insertBefore(row, before || null);
+    added++;
   }
-  const cap = stream.kind === 'logs' ? Math.min(maxLogRows, Math.max(1, Number.parseInt(byId('logLimit').value, 10) || 120)) : 120;
-  while (stream.viewer.children.length > cap) stream.viewer.lastElementChild.remove();
-  if (stream.kind === 'logs') text('logCount', String(stream.viewer.children.length));
+  const cap = stream.kind === 'logs' ? Math.min(maxLogRows, Math.max(1, Number.parseInt(byId('logLimit').value, 10) || 200)) : 200;
+  while (viewer.children.length > cap) viewer.lastElementChild.remove();
+  if (anchor && added) {
+    if (anchor.isConnected) viewer.scrollTop += anchor.getBoundingClientRect().top - oldY;
+    if (fresh) stream.unseen += added;
+  }
+  syncLogViewState(stream);
 }
 
 function logParams(stream, snapshot = false) {
   const params = new URLSearchParams();
   if (stream.level.value) params.set('level', stream.level.value);
   if (stream.scope.value.trim()) params.set('scope', stream.scope.value.trim().slice(0, 80));
-  if (snapshot) params.set('limit', stream.kind === 'logs' ? byId('logLimit').value || '120' : '40');
+  if (stream.query.value.trim()) params.set('q', stream.query.value.trim().slice(0, 120));
+  if (snapshot) params.set('limit', stream.kind === 'logs' ? byId('logLimit').value || '200' : '120');
   return params;
 }
 
@@ -1074,12 +1125,19 @@ function ensureLiveLogs() {
   const panel = kind === 'monitoring' ? byId('liveLogPanel') : panelMap.get(route);
   liveLogs = { kind, panel, viewer: byId(kind === 'monitoring' ? 'monitorLogViewer' : 'logViewer'), state: $('[data-log-state]', panel),
     level: kind === 'monitoring' ? $('[data-log-level]', panel) : byId('logLevel'), scope: kind === 'monitoring' ? $('[data-log-scope]', panel) : byId('logScope'),
+    jump: $('[data-log-jump]', panel), unseen: 0, countNode: $('[data-log-count]', panel), query: $('[data-log-query]', panel) || byId('logQuery'),
     pause: $('[data-log-pause]', panel), paused: false, source: null, seen: new Set(), revision: 0 };
   connectLogs(liveLogs);
+  if (kind === 'logs') void loadLogs(context(), liveLogs).catch(() => notify('历史日志读取失败'));
 }
 
 function bindLogControls() {
   for (const panel of [byId('liveLogPanel'), panelMap.get('status:logs')]) {
+    const viewer = $('.log-viewer', panel);
+    viewer.addEventListener('scroll', () => { if (liveLogs?.panel === panel) updateJumpPill(liveLogs); }, { passive: true });
+    for (const node of $$('[data-log-jump], [data-log-top], [data-log-bottom]', panel)) {
+      node.addEventListener('click', () => { viewer.scrollTop = node.hasAttribute('data-log-bottom') ? viewer.scrollHeight : 0; if (liveLogs?.panel === panel) updateJumpPill(liveLogs); });
+    }
     const pause = $('[data-log-pause]', panel);
     pause.addEventListener('click', () => {
       const stream = liveLogs;
@@ -1096,21 +1154,28 @@ function bindLogControls() {
       ++stream.revision;
       stream.clearedAt = new Date().toISOString();
       stream.viewer.replaceChildren();
-      if (stream.kind === 'logs') text('logCount', '0');
+      syncLogViewState(stream);
     });
-    const refilter = () => {
+    const refilter = (immediate = false) => {
       const stream = liveLogs;
       if (!stream || stream.panel !== panel) return;
       clearTimeout(stream.filterTimer);
-      stream.filterTimer = setTimeout(() => {
+      const apply = () => {
         if (stream !== liveLogs) return;
         stream.viewer.replaceChildren();
         stream.seen.clear();
         stream.clearedAt = null;
         if (stream.kind === 'logs') text('logCount', '0');
+        stream.unseen = 0;
+        syncLogViewState(stream);
         connectLogs(stream);
-      }, 250);
+        void loadLogs(context(), stream).catch(() => notify('历史日志读取失败'));
+      };
+      if (immediate === true) apply(); else stream.filterTimer = setTimeout(apply, 200);
     };
+    const input = $('[data-log-query]', panel) || byId('logQuery');
+    input.addEventListener('input', refilter);
+    input.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing) refilter(true); });
     ($('[data-log-level]', panel) || byId('logLevel')).addEventListener('change', refilter);
     ($('[data-log-scope]', panel) || byId('logScope')).addEventListener('input', refilter);
   }

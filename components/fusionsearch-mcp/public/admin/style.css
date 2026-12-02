@@ -198,7 +198,7 @@ summary { width: fit-content; cursor: pointer; color: var(--sub); font-size: 13p
 .history-cell.down { background: var(--danger); }
 .history-cell.warning { background: var(--warn); }
 .history-cell.paused { background: var(--hover); }
-.log-toolbar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; align-items: end; gap: 8px; }
+.log-toolbar { display: grid; grid-template-columns: minmax(160px, 2fr) minmax(126px, 1.15fr) minmax(110px, 1fr) minmax(84px, .8fr) auto; align-items: end; gap: 8px; }
 .log-entry { border-top: 1px solid var(--rule); padding-block: 8px; }
 .log-entry-head { display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted-foreground); }
 .toast-host { position: fixed; z-index: 2; inset: auto 12px 12px; pointer-events: none; display: grid; justify-items: center; }
@@ -230,7 +230,20 @@ button:active:not(:disabled), .soft-button:active { transform: translateY(1px); 
 .live-badge::before { content: ''; width: 6px; height: 6px; border: 1px solid var(--hover); }
 .live-badge.is-live { color: var(--ok); font-weight: 650; }
 .live-badge.is-live::before { background: var(--ok); border-color: var(--ok); }
-.log-viewer { max-height: 32rem; overflow: auto; overflow-wrap: anywhere; }
+.live-log-head { display: flex; align-items: baseline; gap: 10px; }
+.live-log-toolbar input[data-log-query] { width: 15em; max-width: 100%; }
+.log-viewer-shell { position: relative; border: 1px solid var(--rule); border-radius: 3px; background: var(--card); }
+.log-viewer { min-height: 12rem; max-height: 24rem; overflow: hidden auto; overflow-anchor: none; overscroll-behavior: contain; overflow-wrap: anywhere; padding: 0 12px; scrollbar-width: thin; scrollbar-color: var(--hover) var(--well); }
+.log-viewer-tall { min-height: 18rem; max-height: min(62vh, 42rem); }
+.log-entry { padding: 8px 6px; }
+.log-entry:first-child { border-top: 0; }
+.log-entry:hover { background: var(--well); }
+.log-entry[data-level=warn] { border-left: 2px solid var(--warn); }
+.log-entry[data-level=error] { border-left: 2px solid var(--danger); }
+.log-empty { padding: 24px 8px; text-align: center; color: var(--muted-foreground); }
+.log-hit { background: #f6e3c8; color: var(--foreground); }
+.log-jump-pill { position: absolute; top: 8px; right: 14px; z-index: 1; background: var(--dark); color: white; font-size: 12px; min-height: 28px; }
+.log-jump-pill:hover { background: #383833; }
 .log-entry.is-new, .toast-item { animation: admin-enter 180ms ease-out; }
 @keyframes admin-spin { to { transform: rotate(360deg); } }
 @keyframes admin-scan { from { transform: scaleX(.25); opacity: .25; } to { transform: scaleX(1); opacity: 1; } }
@@ -250,6 +263,7 @@ button:active:not(:disabled), .soft-button:active { transform: translateY(1px); 
   .uptimer-card { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 800px) {
+  .log-toolbar .log-search-field { grid-column: 1 / -1; }
   .page-head { gap: 6px; padding: 4px 10px; }
   .head-actions { gap: 4px; }
   .head-actions button { padding-inline: 5px; }

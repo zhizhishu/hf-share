@@ -688,15 +688,17 @@
               <p class="inline-hint">模型目录、MCP 握手和账号池检查不等于搜索或问答实测。下方实时日志会显示每次调用和检测的结果。</p>
               <div class="monitor-table" id="monitoringServices"></div>
               <section id="liveLogPanel" class="live-log-panel" aria-labelledby="monitorLogHeading">
-                <h3 id="monitorLogHeading">实时日志</h3>
+                <div class="live-log-head"><h3 id="monitorLogHeading">实时日志</h3><small data-log-count>0 条</small></div>
                 <div class="live-log-toolbar">
                   <span class="live-badge" data-log-state role="status">离线</span>
+                  <label>搜索 <input data-log-query type="search" maxlength="120" placeholder="渠道、状态码或消息" aria-label="搜索实时日志" /></label>
                   <label>级别 <select data-log-level aria-label="实时日志级别"><option value="">全部</option><option value="debug">调试</option><option value="info">普通</option><option value="warn">警告</option><option value="error">错误</option></select></label>
                   <label>模块 <input data-log-scope aria-label="实时日志模块关键词" type="text" maxlength="80" placeholder="如 probe" /></label>
                   <button data-log-pause type="button" aria-pressed="false">暂停</button>
+                  <button data-log-bottom type="button">滚到底部</button>
                   <button data-log-clear type="button">清空视图</button>
                 </div>
-                <div id="monitorLogViewer" class="log-viewer" aria-label="实时日志记录"></div>
+                <div class="log-viewer-shell"><button class="log-jump-pill" data-log-jump type="button" hidden>回到最新</button><div id="monitorLogViewer" class="log-viewer" tabindex="0" aria-label="实时日志记录"></div></div>
               </section>
             </section>
 
@@ -728,6 +730,7 @@
               <p>当前显示 <strong id="logCount">-</strong> 条</p>
               <details class="admin-details"><summary>日志文件位置</summary><code id="logFilePath">-</code></details>
               <div class="log-toolbar">
+                <label class="field log-search-field"><span>关键词搜索</span><input id="logQuery" type="search" autocomplete="off" maxlength="120" placeholder="如 grok 401（空格分词）" /></label>
                 <label class="field">
                   <span>日志级别</span>
                   <select id="logLevel">
@@ -744,7 +747,7 @@
                 </label>
                 <label class="field">
                   <span>读取条数</span>
-                  <input id="logLimit" type="number" min="1" max="500" value="120" />
+                  <input id="logLimit" type="number" min="1" max="500" value="200" />
                 </label>
                 <button class="soft-button" id="loadLogs" type="button">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5" /></svg>
@@ -754,9 +757,11 @@
               <div class="live-log-toolbar">
                 <span class="live-badge" data-log-state role="status">离线</span>
                 <button data-log-pause type="button" aria-pressed="false">暂停</button>
+                <button data-log-top type="button">回到顶部</button>
+                <button data-log-bottom type="button">滚到底部</button>
                 <button data-log-clear type="button">清空视图</button>
               </div>
-              <div class="log-viewer" id="logViewer" aria-label="运行日志记录"></div>
+              <div class="log-viewer-shell"><button class="log-jump-pill" data-log-jump type="button" hidden>回到最新</button><div class="log-viewer log-viewer-tall" id="logViewer" tabindex="0" aria-label="运行日志记录"></div></div>
             </section>
           </section>
         </main>

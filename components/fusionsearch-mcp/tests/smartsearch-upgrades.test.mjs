@@ -271,6 +271,26 @@ test('admin SSE authenticates, filters init/live, redacts values and closes on l
   assert.equal(await stream.next(), null);
 });
 
+test('disk log search matches all literal words after redaction and before limit', async () => {
+  const saved = logEvent('warn', 'probe', '查找示例 Bearer fixture-hidden-value', { provider: 'grok', action: 'models', httpStatus: 401 });
+  logEvent('info', 'probe', '查找示例', { provider: 'grok', httpStatus: 200 });
+  const query = async q => (await (await fetch(`${baseUrl}/api/admin/logs?${new URLSearchParams({q, limit:'1'})}`)).json()).entries;
+  assert.deepEqual((await query('GROK 401 查找示例 Models')).map(e => e.id), [saved.id]);
+  assert.deepEqual(await query('查找示例 fixture-hidden-value'), []);
+  assert.deepEqual(await query('查找示例 .*'), []);
+});
+
+test('SSE log search filters init and subsequent live events with the same words', async t => {
+  const origin = await fixtureApp(t, { adminAuthEnabled:true, adminToken:'fixture-login-only', sessionSecret:'fixture-search-session' });
+  const log = httpStatus => logEvent('warn', 'probe', '流式检索测试', {provider:'serper', httpStatus});
+  const seed = log(401); log(200);
+  const stream = await fixtureStream(t, `${origin}/api/admin/logs/stream?${new URLSearchParams({q:'SERPER 401 流式检索测试'})}`, await fixtureLogin(origin));
+  const init = await stream.next(); assert.equal(init.event, 'init'); assert.deepEqual(init.data.map(e=>e.id), [seed.id]);
+  log(200); const fresh = log(401);
+  const live = await stream.next(); assert.equal(live.event,'log'); assert.equal(live.data.id,fresh.id);
+  stream.abort();
+});
+
 test('SSE connection cap releases slots after client disconnect', async (t) => {
   const origin = await fixtureApp(t);
   const endpoint = `${origin}/api/admin/logs/stream`;

@@ -50,7 +50,7 @@ import { SourceCache, mergeSources, newSessionId } from './sourceCache.js';
 import { SMART_STRATEGY_IDS } from './smartStrategies.js';
 import { createAuth } from './auth.js';
 import { createSiteGate } from './siteGate.js';
-import { configureLogger, getLogFilePath, getRecentMemoryLogs, logEvent, readLogEntries, subscribeLogs } from './logger.js';
+import { configureLogger, getLogFilePath, getRecentMemoryLogs, logEvent, matchesLogFilter, readLogEntries, subscribeLogs } from './logger.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ADMIN_DIR = path.resolve(__dirname, '../public/admin');
@@ -289,7 +289,8 @@ const adminSecurityUpdateSchema = z.object({
 const adminLogsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(120),
   level: z.enum(['', 'debug', 'info', 'warn', 'error']).default(''),
-  scope: z.string().trim().max(80).default('')
+  scope: z.string().trim().max(80).default(''),
+  q: z.string().trim().max(120).default('')
 });
 
 const monitoringProbeSchema = z.object({
@@ -2643,8 +2644,7 @@ export function createApp(userConfig = {}) {
     const parsed = adminLogsQuerySchema.safeParse(req.query);
     if (!parsed.success) return next(parsed.error);
     if (logStreams.size >= 20) return res.status(503).json({ error: { code: 'LOG_STREAM_LIMIT', message: '实时日志连接已满' } });
-    const { level, scope } = parsed.data;
-    const keyword = scope.toLowerCase();
+    const filters = parsed.data;
     let closed = false;
     let waiting = false;
     let unsubscribe;
@@ -2686,11 +2686,11 @@ export function createApp(userConfig = {}) {
     res.set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no' });
     res.flushHeaders();
     unsubscribe = subscribeLogs((entry) => {
-      if ((!level || entry.level === level) && (!keyword || entry.scope.includes(keyword))) send(frame('log', entry));
+      if (matchesLogFilter(entry, filters)) send(frame('log', entry));
     });
     heartbeat = setInterval(() => send(': heartbeat\n\n'), 25_000);
     heartbeat.unref?.();
-    send(frame('init', getRecentMemoryLogs(40, { level, scope })));
+    send(frame('init', getRecentMemoryLogs(80, filters)));
   });
 
   app.get('/api/admin/logs', auth.requireAdmin, asyncHandler(async (req, res) => {
