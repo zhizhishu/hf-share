@@ -48,6 +48,7 @@ import {
 } from './smartRouter.js';
 import { SourceCache, mergeSources, newSessionId } from './sourceCache.js';
 import { SMART_STRATEGY_IDS } from './smartStrategies.js';
+import { createMcpProgressReporter } from './progressReporter.js';
 import { createAuth } from './auth.js';
 import { createSiteGate } from './siteGate.js';
 import { configureLogger, getLogFilePath, getRecentMemoryLogs, logEvent, matchesLogFilter, readLogEntries, subscribeLogs } from './logger.js';
@@ -66,6 +67,9 @@ export const DEFAULT_CONFIG = {
   grokApiUrl: '',
   grokApiKey: '',
   grokModel: 'grok-4.7,grok-4.6',
+  grokReasoningEffort: 'high',
+  grokTotalTimeoutMs: 180_000,
+  grokIdleTimeoutMs: 30_000,
   grokSystemPrompt: DEFAULT_GROK_SYSTEM_PROMPT,
   tavilyEnabled: true,
   tavilyProvider: 'rest',
@@ -111,6 +115,9 @@ const HF_SECRET_OPTIONS = [
   { key: 'GROK_API_URL', label: 'Grok/OpenAI-compatible URL', multiline: false },
   { key: 'GROK_API_KEY', label: 'Grok API key', multiline: false },
   { key: 'GROK_MODEL', label: 'Grok model', multiline: false },
+  { key: 'GROK_REASONING_EFFORT', label: 'Grok reasoning effort: low/medium/high/xhigh/off', multiline: false },
+  { key: 'GROK_SUMMARY_TIMEOUT_MS', label: 'Grok synthesis total timeout ms (default 180000)', multiline: false },
+  { key: 'GROK_IDLE_TIMEOUT_MS', label: 'Grok stream idle timeout ms (default 30000)', multiline: false },
   { key: 'GROK_SYSTEM_PROMPT', label: 'Grok system prompt', multiline: true },
   { key: 'TAVILY_ENABLED', label: 'Tavily enabled', multiline: false },
   { key: 'TAVILY_PROVIDER', label: 'Tavily provider: rest or mcp', multiline: false },
@@ -150,6 +157,9 @@ const HF_SECRET_KEYS = HF_SECRET_OPTIONS.map((item) => item.key);
 const HF_VARIABLE_KEYS = new Set([
   'GROK_API_URL',
   'GROK_MODEL',
+  'GROK_REASONING_EFFORT',
+  'GROK_SUMMARY_TIMEOUT_MS',
+  'GROK_IDLE_TIMEOUT_MS',
   'SERPER_API_URL',
   'EXA_API_URL'
 ]);
@@ -170,6 +180,7 @@ const KEY_CENTER_FIELDS = {
   search2apiCookie: { configField: null, hfKey: 'SEARCH_SH_COOKIE', kind: 'env-only' },
   grokApiUrl: { configField: 'grokApiUrl', hfKey: 'GROK_API_URL', kind: 'variable' },
   grokModel: { configField: 'grokModel', hfKey: 'GROK_MODEL', kind: 'variable' },
+  grokReasoningEffort: { configField: 'grokReasoningEffort', hfKey: 'GROK_REASONING_EFFORT', kind: 'variable' },
   grokApiKey: { configField: 'grokApiKey', hfKey: 'GROK_API_KEY', kind: 'secret' },
   tavilyApiKey: { configField: 'tavilyApiKey', hfKey: 'TAVILY_API_KEY', kind: 'secret' },
   tavilyMcpToken: { configField: 'tavilyMcpToken', hfKey: 'TAVILY_MCP_TOKEN', kind: 'secret' },
@@ -240,6 +251,9 @@ const adminConfigUpdateSchema = z.object({
   grokApiKey: z.string().optional(),
   clearGrokApiKey: z.boolean().optional(),
   grokModel: z.string().trim().optional(),
+  grokReasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'off']).optional(),
+  grokTotalTimeoutMs: z.number().int().min(3000).max(600_000).optional(),
+  grokIdleTimeoutMs: z.number().int().min(2000).max(600_000).optional(),
   syncGrokHfSecrets: z.boolean().optional(),
   grokHfToken: z.string().trim().optional(),
   grokSystemPrompt: z.string().trim().optional(),
@@ -1884,7 +1898,7 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
       url: z.string().trim().min(1).describe('网页 URL，可省略 https:// 但需要像 example.com/path 这样的域名'),
       question: z.string().trim().describe('可选：针对网页内容要回答的问题').optional(),
       summarize: z.boolean().describe('是否让 Grok 基于抓取内容总结，默认 false').optional(),
-      timeoutMs: z.number().int().min(5000).max(120000).describe('每个 provider 请求超时毫秒数').optional()
+      timeoutMs: z.number().int().min(5000).max(240000).describe('每个 provider 请求超时毫秒数').optional()
     };
     const smartFetchSchema = z.object(smartFetchShape);
     server.registerTool(
@@ -1894,14 +1908,18 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
         description: 'Fusion Orchestrator 网页证据管线：Tavily Extract -> Firecrawl Scrape -> HTML fetch，归一化正文证据并可让 Grok 总结',
         inputSchema: smartFetchShape
       },
-      async (input) => {
+      async (input, extra) => {
         const parsed = await smartFetchSchema.parseAsync(input);
+        // MCP progress：有 progressToken 才真实发送，否则是零成本 noop；caller signal 向下传递。
+        const progress = createMcpProgressReporter(extra, 'smart_fetch');
         const result = await executeSmartFetch({
           config,
           url: parsed.url,
           question: parsed.question || '',
           summarize: Boolean(parsed.summarize),
           timeoutMs: parsed.timeoutMs,
+          signal: extra?.signal,
+          progress,
           monitor: monitoring
         });
         return {
@@ -1934,7 +1952,7 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
       // SmartSearch v2 契约 §4：兼容布尔的同时接受 'true'/'false'/'auto' 字符串（auto=按问题
       // 与证据量自动决定是否汇总）。扁平 union 不用嵌套 schema，老客户端传 boolean 不受影响。
       summarize: z.union([z.boolean(), z.enum(['true', 'false', 'auto'])]).describe('是否交给 Grok 汇总，默认 true；可传布尔或 "true"/"false"/"auto"（auto=自动判断）。Grok 失败时仍返回证据。显式给出时覆盖档位预设').optional(),
-      timeoutMs: z.number().int().min(5000).max(120000).describe('请求超时毫秒数').optional()
+      timeoutMs: z.number().int().min(5000).max(240000).describe('请求超时毫秒数').optional()
     };
     const smartResearchSchema = z.object(smartResearchShape);
     server.registerTool(
@@ -1944,8 +1962,9 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
         description: 'Fusion Orchestrator 研究入口：自动识别 URL/问题，多源检索、证据归一、去重排序、交叉验证，再由 Grok 合成答案',
         inputSchema: smartResearchShape
       },
-      async (input) => {
+      async (input, extra) => {
         const parsed = await smartResearchSchema.parseAsync(input);
+        const progress = createMcpProgressReporter(extra, 'smart_research');
         const result = await executeSmartResearch({
           config,
           input: parsed.input,
@@ -1957,6 +1976,8 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
           summarize: parsed.summarize,
           strategy: parsed.strategy,
           timeoutMs: parsed.timeoutMs,
+          signal: extra?.signal,
+          progress,
           monitor: monitoring
         });
         const sessionId = newSessionId();
@@ -2298,6 +2319,9 @@ export function createApp(userConfig = {}) {
       grokApiUrl: Boolean(process.env.GROK_API_URL),
       grokApiKey: Boolean(process.env.GROK_API_KEY),
       grokModel: Boolean(process.env.GROK_MODEL),
+      grokReasoningEffort: Boolean(process.env.GROK_REASONING_EFFORT),
+      grokSummaryTimeoutMs: Boolean(process.env.GROK_SUMMARY_TIMEOUT_MS),
+      grokIdleTimeoutMs: Boolean(process.env.GROK_IDLE_TIMEOUT_MS),
       grokSystemPrompt: Boolean(process.env.GROK_SYSTEM_PROMPT),
       tavilyProvider: Boolean(process.env.TAVILY_PROVIDER || process.env.TAVILY_MODE),
       tavilyApiKey: Boolean(process.env.TAVILY_API_KEY),
@@ -2343,6 +2367,9 @@ export function createApp(userConfig = {}) {
       grokApiUrl: config.grokApiUrl,
       grokApiKey: config.grokApiKey,
       grokModel: config.grokModel,
+      grokReasoningEffort: config.grokReasoningEffort,
+      grokTotalTimeoutMs: config.grokTotalTimeoutMs,
+      grokIdleTimeoutMs: config.grokIdleTimeoutMs,
       grokSystemPrompt: config.grokSystemPrompt,
       tavilyEnabled: config.tavilyEnabled,
       tavilyProvider: config.tavilyProvider,
@@ -2976,6 +3003,15 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     if (next.grokModel !== undefined && next.grokModel) {
       config.grokModel = next.grokModel;
     }
+    if (next.grokReasoningEffort !== undefined) {
+      config.grokReasoningEffort = next.grokReasoningEffort;
+    }
+    if (next.grokTotalTimeoutMs !== undefined) {
+      config.grokTotalTimeoutMs = next.grokTotalTimeoutMs;
+    }
+    if (next.grokIdleTimeoutMs !== undefined) {
+      config.grokIdleTimeoutMs = next.grokIdleTimeoutMs;
+    }
     if (next.grokSystemPrompt !== undefined) {
       config.grokSystemPrompt = next.grokSystemPrompt || DEFAULT_GROK_SYSTEM_PROMPT;
     }
@@ -3501,7 +3537,10 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         platform: input.platform,
         model: input.model,
         extraSources: input.extraSources ?? 0,
-        timeoutMs: ADMIN_TEST_TIMEOUT_MS
+        // Admin 连通性测试：短预算 + low reasoning，快速给结果，不吃满 ADMIN_TEST_TIMEOUT_MS。
+        timeoutMs: 45_000,
+        idleTimeoutMs: 25_000,
+        reasoningEffort: 'low'
       });
       monitoring.record('grok', {
         ok: true,

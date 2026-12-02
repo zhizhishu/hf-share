@@ -16,6 +16,7 @@ import {
 } from './fusionOrchestrator.js';
 import { mergeSources } from './sourceCache.js';
 import { resolveSmartStrategy } from './smartStrategies.js';
+import { noopProgressReporter } from './progressReporter.js';
 import {
   classifyProviderError,
   computeProviderFingerprint,
@@ -24,9 +25,15 @@ import {
 } from './providerHealth.js';
 
 const DEFAULT_TIMEOUT_MS = 45_000;
-// Grok 总结/汇总的独立短超时：Grok 中转挂/慢时，到点就降级返回抓取原文/证据，别用满整个
-// timeoutMs 干等——那会撞爆 MCP 客户端 ~60s 硬超时，连已抓到的降级内容都拿不到。
-const GROK_SUMMARY_TIMEOUT_MS = 30_000;
+// Grok 合成预算：idle 只看“多久没新字节”，summary/deep 是整次汇总的总时长上限。
+// 给 settleProviderCall 的外层计时器额外 +2s（见 executeSmartResearch），保证
+// executeGrokWebSearch 抛出的精确诊断码（TTFB / stream_idle / total）不会被
+// “grok 请求超时”覆盖。
+const DEFAULT_RESEARCH_TIMEOUT_MS = 60_000;
+export const GROK_IDLE_TIMEOUT_MS = 30_000;
+export const GROK_SUMMARY_TIMEOUT_MS = 180_000;
+export const GROK_DEEP_SUMMARY_TIMEOUT_MS = 180_000;
+const GROK_SETTLE_GRACE_MS = 2_000;
 const MAX_CONTENT_FOR_GROK = 12_000;
 export const FAST_CUTOFF_MS = 12_000;
 export const AI_CUTOFF_MS = 28_000;
@@ -82,13 +89,25 @@ export async function executeSmartFetch({
   url,
   question = '',
   summarize = false,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
+  timeoutMs,
+  signal,
+  progress = noopProgressReporter,
   monitor
 }) {
   const targetUrl = normalizeUrl(url);
   if (!targetUrl) {
     throw new Error('smart_fetch 需要合法 URL');
   }
+  const hasExplicitTimeout = timeoutMs !== undefined && timeoutMs !== null && Number(timeoutMs) > 0;
+  const fetchTimeoutMs = hasExplicitTimeout ? Number(timeoutMs) : DEFAULT_TIMEOUT_MS;
+  // Grok 预算独立于抓取超时：默认 90s 总时长 / 30s idle，可被 config 覆盖。
+  const grokTotalBudget = hasExplicitTimeout
+    ? Number(timeoutMs)
+    : (Number(config?.grokTotalTimeoutMs) > 0 ? Number(config.grokTotalTimeoutMs) : GROK_SUMMARY_TIMEOUT_MS);
+  const grokIdleBudget = Math.min(
+    Number(config?.grokIdleTimeoutMs) > 0 ? Number(config.grokIdleTimeoutMs) : GROK_IDLE_TIMEOUT_MS,
+    grokTotalBudget
+  );
 
   const attempts = [];
   let content = '';
@@ -132,13 +151,13 @@ export async function executeSmartFetch({
   };
 
   if (!content) {
-    await tryProvider('tavily', 'Tavily Extract', () => executeTavilyExtractOnly({ config, url: targetUrl, timeoutMs }));
+    await tryProvider('tavily', 'Tavily Extract', () => executeTavilyExtractOnly({ config, url: targetUrl, timeoutMs: fetchTimeoutMs }));
   }
   if (!content) {
-    await tryProvider('firecrawl', 'Firecrawl Scrape', () => executeFirecrawlFetch({ config, url: targetUrl, timeoutMs }));
+    await tryProvider('firecrawl', 'Firecrawl Scrape', () => executeFirecrawlFetch({ config, url: targetUrl, timeoutMs: fetchTimeoutMs }));
   }
   if (!content) {
-    await tryProvider('html_fetch', 'HTML Fetch', () => fetchHtmlText(targetUrl, timeoutMs));
+    await tryProvider('html_fetch', 'HTML Fetch', () => fetchHtmlText(targetUrl, fetchTimeoutMs));
   }
 
   if (!content) {
@@ -167,9 +186,12 @@ export async function executeSmartFetch({
     try {
       const result = await executeGrokWebSearch({
         config,
-        query: buildFetchSynthesisPrompt({ url: targetUrl, question, content, attempts }),
+        query: buildFetchSynthesisPrompt({ url: targetUrl, question, content, attempts, maxContentChars: MAX_CONTENT_FOR_GROK }),
         extraSources: 0,
-        timeoutMs: Math.min(timeoutMs, GROK_SUMMARY_TIMEOUT_MS)
+        timeoutMs: grokTotalBudget,
+        idleTimeoutMs: grokIdleBudget,
+        signal,
+        progress
       });
       answer = result.content;
       recordMonitor(monitor, 'grok', {
@@ -214,15 +236,21 @@ export async function executeSmartResearch({
   deep,
   summarize,
   strategy,
-  timeoutMs = 60_000,
+  timeoutMs,
   cutoffMs, aiCutoffMs = cutoffMs ?? AI_CUTOFF_MS,
   healthStore = defaultProviderHealth,
+  signal,
+  progress = noopProgressReporter,
   monitor
 }) {
   const normalizedInput = String(input || question || '').trim();
   if (!normalizedInput) {
     throw new Error('smart_research 需要关键词、问题或 URL');
   }
+  // 显式 timeoutMs 才能收窄搜索/Grok 预算；未传时用独立默认值，不再让 Grok 继承
+  // 一个短到不足以完成长思考的总预算。
+  const hasExplicitTimeout = timeoutMs !== undefined && timeoutMs !== null && Number(timeoutMs) > 0;
+  const searchTimeoutMs = hasExplicitTimeout ? Number(timeoutMs) : DEFAULT_RESEARCH_TIMEOUT_MS;
 
   // 档位预设：未指定 strategy 时保持现状默认（limit=5, deep=false, summarize=true）。
   // 指定 strategy 时，显式入参优先，其次档位预设，最后内置默认。
@@ -242,7 +270,9 @@ export async function executeSmartResearch({
       url,
       question,
       summarize: requestedSummarize,
-      timeoutMs,
+      timeoutMs: hasExplicitTimeout ? Number(timeoutMs) : undefined,
+      signal,
+      progress,
       monitor
     });
   }
@@ -305,7 +335,9 @@ export async function executeSmartResearch({
     const notConfigured = errorType === 'config_error' || isNotConfiguredError(outcome.error);
     const status = cancelled ? 'cancelled' : notConfigured ? 'paused' : 'down';
     const message = cancelled
-      ? `达到同轮快源截断时间（${Math.round(grace)}ms），已取消`
+      ? (outcome.error?.code === 'CALLER_ABORTED'
+        ? '调用方已取消（caller aborted）'
+        : `达到同轮快源截断时间（${Math.round(grace)}ms），已取消`)
       : describeProviderFailure(outcome.error, errorType);
     attempts.push({
       provider: providerId,
@@ -363,9 +395,10 @@ export async function executeSmartResearch({
     }
 
     const generation = healthStore?.getGeneration?.(id);
-    const task = settleProviderCall(({ signal }) => factory({ signal }), {
+    const task = settleProviderCall(({ signal: providerSignal }) => factory({ signal: providerSignal }), {
       timeoutMs: providerTimeoutMs,
-      providerId: id
+      providerId: id,
+      signal
     });
     return {
       id,
@@ -380,7 +413,7 @@ export async function executeSmartResearch({
       id: 'libresearch',
       label: 'LibreSearch 搜索',
       fast: true,
-      timeoutMs,
+      timeoutMs: searchTimeoutMs,
       factory: async ({ signal }) => {
         const { payload, params } = await executeSearch({
           endpoint: config.searchEndpoint,
@@ -400,10 +433,10 @@ export async function executeSmartResearch({
     {
       id: 'search2api',
       label: 'Search-2api 答案',
-      timeoutMs: Math.min(timeoutMs, 90_000),
+      timeoutMs: Math.min(searchTimeoutMs, 90_000),
       factory: ({ signal }) => callSearch2Api(config, {
         prompt: query,
-        timeoutMs: Math.min(timeoutMs, 90_000),
+        timeoutMs: Math.min(searchTimeoutMs, 90_000),
         signal
       })
     },
@@ -411,16 +444,16 @@ export async function executeSmartResearch({
       id: 'tavily',
       label: 'Tavily Search',
       fast: true,
-      timeoutMs,
+      timeoutMs: searchTimeoutMs,
       factory: ({signal}) => executeTavilySearchOnly({ signal, config, query, maxResults: effectiveLimit })
     },
     {
       id: 'perplexity',
       label: 'Perplexity 答案',
-      timeoutMs: Math.min(timeoutMs, 60_000),
+      timeoutMs: Math.min(searchTimeoutMs, 60_000),
       factory: ({ signal }) => callPerplexity(config, {
         prompt: query,
-        timeoutMs: Math.min(timeoutMs, 60_000),
+        timeoutMs: Math.min(searchTimeoutMs, 60_000),
         signal
       })
     },
@@ -428,24 +461,24 @@ export async function executeSmartResearch({
       id: 'serper',
       label: 'Serper Google SERP',
       fast: true,
-      timeoutMs: Math.min(timeoutMs, 20_000),
+      timeoutMs: Math.min(searchTimeoutMs, 20_000),
       factory: ({signal}) => executeSerperSearch({
         signal, config,
         query,
         maxResults: effectiveLimit,
-        timeoutMs: Math.min(timeoutMs, 20_000)
+        timeoutMs: Math.min(searchTimeoutMs, 20_000)
       })
     },
     {
       id: 'exa',
       label: 'Exa 语义检索',
       fast: true,
-      timeoutMs: Math.min(timeoutMs, 20_000),
+      timeoutMs: Math.min(searchTimeoutMs, 20_000),
       factory: ({signal}) => executeExaSearch({
         signal, config,
         query,
         maxResults: effectiveLimit,
-        timeoutMs: Math.min(timeoutMs, 20_000)
+        timeoutMs: Math.min(searchTimeoutMs, 20_000)
       })
     }
   ];
@@ -478,6 +511,7 @@ export async function executeSmartResearch({
   }
 
   const entries = providerDefinitions.map((definition) => startProvider(definition));
+  await progress.tick('搜索开始：并发调用各渠道');
   const results = {};
   const fastFinished = new Set();
   const fastSuccessful = new Set();
@@ -487,7 +521,7 @@ export async function executeSmartResearch({
     if (pages || !effectiveDeep) return;
     const selected = [...new Map(candidates.filter(s => /^https?:\/\//i.test(s.url)).map(s => [s.url, s])).values()].slice(0, 2);
     if (selected.length) pages = Promise.all(selected.map(async source => {
-      try { return {source, fetchedResult: await executeSmartFetch({config, url:source.url, summarize:false, timeoutMs:Math.min(timeoutMs, 25_000), monitor})}; }
+      try { return {source, fetchedResult: await executeSmartFetch({config, url:source.url, summarize:false, timeoutMs:Math.min(searchTimeoutMs, 25_000), signal, monitor})}; }
       catch { return {source, fetchedResult:{ok:false,error:'正文抓取失败'}}; }
     }));
   };
@@ -503,7 +537,7 @@ export async function executeSmartResearch({
   const armCutoff = () => {
     if (cutoffTimer) return;
     cutoffTimer = setTimeout(cancelRemaining, effectiveCutoffMs, true, effectiveCutoffMs);
-    const aiGrace = Math.min(timeoutMs, Math.max(0, Number(aiCutoffMs) || 0));
+    const aiGrace = Math.min(searchTimeoutMs, Math.max(0, Number(aiCutoffMs) || 0));
     aiTimer = setTimeout(cancelRemaining, aiGrace, false, aiGrace);
   };
   const trackFastCompletion = (providerId, result) => {
@@ -530,6 +564,8 @@ export async function executeSmartResearch({
   })));
   clearTimeout(cutoffTimer); clearTimeout(aiTimer);
 
+  await progress.tick('搜索渠道已全部返回');
+
   const libre = results.libresearch || { ok: false, error: 'LibreSearch 未返回' };
   const search2api = results.search2api || { ok: false, error: 'Search-2api 未返回' };
   const tavily = results.tavily || { ok: false, error: 'Tavily 未返回' };
@@ -537,7 +573,7 @@ export async function executeSmartResearch({
   const serper = results.serper || { ok: false, error: 'Serper 未返回' };
   const exa = results.exa || { ok: false, error: 'Exa 未返回' };
 
-  const run = (providerId, label, fn, providerTimeoutMs = timeoutMs) => startProvider({
+  const run = (providerId, label, fn, providerTimeoutMs = searchTimeoutMs) => startProvider({
     id: providerId,
     label,
     timeoutMs: providerTimeoutMs,
@@ -658,6 +694,7 @@ export async function executeSmartResearch({
     evidenceBlocks,
     fetched,
     attempts,
+    rankedSourceGroups: sourceGroups,
     limit: Math.max(effectiveLimit, 1) * 2
   });
 
@@ -686,7 +723,7 @@ export async function executeSmartResearch({
         overrides: gapOverrides
       });
       return { payload, params };
-    }, timeoutMs);
+    }, searchTimeoutMs);
     let gapAcceptedCount = 0;
     let gapRejectedCount = 0;
     if (supplementary.ok) {
@@ -730,6 +767,7 @@ export async function executeSmartResearch({
           evidenceBlocks,
           fetched,
           attempts,
+          rankedSourceGroups: sourceGroups,
           limit: Math.max(effectiveLimit, 1) * 2
         });
       }
@@ -745,6 +783,8 @@ export async function executeSmartResearch({
     };
   }
 
+  await progress.tick(`证据管线已构建（${pipeline.items.length} 条证据）`);
+
   if (summarizeMode.mode === 'auto') {
     effectiveSummarize = anyEvidence && shouldAutoSummarize({ query, pipeline, attempts });
     if (!effectiveSummarize) {
@@ -752,18 +792,38 @@ export async function executeSmartResearch({
     }
   }
 
+  // Grok 预算：显式 timeoutMs 为硬预算；否则配置 → 档位 → deep/fast 默认。
+  // maxPromptChars 同理取档位预算，避免把全量证据块塔进 prompt。
+  const grokTotalBudget = hasExplicitTimeout
+    ? Number(timeoutMs)
+    : (Number(config?.grokTotalTimeoutMs) > 0
+      ? Number(config.grokTotalTimeoutMs)
+      : (resolvedStrategy?.grokTimeoutMs ?? (effectiveDeep ? GROK_DEEP_SUMMARY_TIMEOUT_MS : GROK_SUMMARY_TIMEOUT_MS)));
+  const grokIdleBudget = Math.min(
+    Number(config?.grokIdleTimeoutMs) > 0 ? Number(config.grokIdleTimeoutMs) : GROK_IDLE_TIMEOUT_MS,
+    grokTotalBudget
+  );
+  const maxPromptChars = resolvedStrategy?.synthesisMaxChars ?? (effectiveDeep ? 24_000 : 16_000);
+
   let answer = '';
   if (effectiveSummarize && anyEvidence) {
-    const grokResult = await run('grok', 'Grok 汇总', () => executeGrokWebSearch({
+    await progress.tick('Grok 汇总开始');
+    // +2s 缓冲：先让 executeGrokWebSearch 自己的两段式计时器抛出精确诊断码，
+    // 而不是被 settleProviderCall 的“grok 请求超时”提前覆盖。
+    const grokResult = await run('grok', 'Grok 汇总', ({ signal: grokSignal }) => executeGrokWebSearch({
       config,
-      query: buildResearchSynthesisPrompt(pipeline),
+      query: buildResearchSynthesisPrompt(pipeline, { maxPromptChars }),
       extraSources: 0,
-      timeoutMs: Math.min(timeoutMs, GROK_SUMMARY_TIMEOUT_MS)
-    }), Math.min(timeoutMs, GROK_SUMMARY_TIMEOUT_MS));
+      timeoutMs: grokTotalBudget,
+      idleTimeoutMs: grokIdleBudget,
+      signal: grokSignal,
+      progress
+    }), grokTotalBudget + GROK_SETTLE_GRACE_MS);
     if (grokResult.ok) {
       answer = grokResult.value.content;
       sourceGroups.push(grokResult.value.sources);
     }
+    await progress.tick(grokResult.ok ? 'Grok 汇总完成' : 'Grok 汇总失败，返回已取得证据');
   }
 
   return {
@@ -841,19 +901,30 @@ export function formatSmartResearchResult(result) {
       : 'Grok 未返回汇总';
     lines.push('', '## 汇总答案', `${reason}，以下为已取得证据。`);
   }
+  // 汇总关闭/失败时，AI 渠道的独到答案不应随 raw dump 一起消失：单独给一段精简摘要。
+  if (!result.answer && result.pipeline?.advisoryAnswers?.length) {
+    const advisoryLines = [];
+    for (const answer of result.pipeline.advisoryAnswers) {
+      const content = String(answer?.content || '').trim();
+      if (!content) continue;
+      advisoryLines.push(`### ${answer.provider || 'AI'}`, content, '');
+    }
+    if (advisoryLines.length) {
+      lines.push('', '## AI 问答摘要（Perplexity / Search-2api）', ...advisoryLines.slice(0, -1));
+    }
+  }
   if (result.pipeline) {
     lines.push('', formatEvidencePipeline(result.pipeline));
   }
-  if (result.evidence?.length) {
-    lines.push('', '## 证据', result.evidence.join('\n\n---\n\n'));
-  }
+  // result.evidence 仍保留在 JS 结果对象上（向后兼容）；Markdown 不再追加冗余的
+  // “## 证据” 多 provider 原文 dump —— 它与 pipeline 排序证据、信源列表重复。
   if (result.sources?.length) {
     lines.push('', '## 信源');
     result.sources.slice(0, 20).forEach((source, index) => {
-      lines.push(`- (${index + 1}) ${source.title || source.url}`);
-      if (source.url) lines.push(`  URL: ${source.url}`);
-      if (source.provider) lines.push(`  Provider: ${source.provider}`);
-      if (source.description) lines.push(`  摘要: ${source.description}`);
+      const label = source.title || source.url || 'source';
+      const urlPart = source.url && source.url !== label ? ` — ${source.url}` : '';
+      const providerPart = source.provider ? `（${source.provider}）` : '';
+      lines.push(`- (${index + 1}) ${label}${urlPart}${providerPart}`);
     });
   }
   if (result.content) {
@@ -1135,7 +1206,7 @@ function extractFastProviderUrls(providerId, value) {
     .filter(Boolean);
 }
 
-function settleProviderCall(factory, { timeoutMs = DEFAULT_TIMEOUT_MS, providerId = 'provider' } = {}) {
+function settleProviderCall(factory, { timeoutMs = DEFAULT_TIMEOUT_MS, providerId = 'provider', signal } = {}) {
   const controller = new AbortController();
   const startedAt = Date.now();
   const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
@@ -1144,12 +1215,16 @@ function settleProviderCall(factory, { timeoutMs = DEFAULT_TIMEOUT_MS, providerI
   let settled = false;
   let cancelError = null;
   let timer = null;
+  const cleanups = [];
 
   const promise = new Promise((resolve) => {
     const finish = (result) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      for (const cleanup of cleanups) {
+        try { cleanup(); } catch { /* listener cleanup is best-effort */ }
+      }
       resolve({
         ...result,
         durationMs: Math.max(0, Date.now() - startedAt)
@@ -1166,6 +1241,22 @@ function settleProviderCall(factory, { timeoutMs = DEFAULT_TIMEOUT_MS, providerI
     controller.signal.addEventListener('abort', () => {
       finish({ ok: false, error: cancelError || createProviderAbortError(providerId) });
     }, { once: true });
+
+    // Outer (MCP caller) cancel: abort every in-flight provider immediately. The error is
+    // tagged CALLER_ABORTED so providerHealth classifies it as 'cancelled' (no cooldown).
+    if (signal) {
+      const abortOuter = () => {
+        if (settled) return;
+        cancelError = createCallerAbortError(providerId);
+        controller.abort(cancelError);
+      };
+      if (signal.aborted) {
+        abortOuter();
+      } else if (typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', abortOuter, { once: true });
+        cleanups.push(() => signal.removeEventListener?.('abort', abortOuter));
+      }
+    }
 
     Promise.resolve()
       .then(() => factory({ signal: controller.signal }))
@@ -1185,6 +1276,13 @@ function settleProviderCall(factory, { timeoutMs = DEFAULT_TIMEOUT_MS, providerI
       controller.abort(cancelError);
     }
   };
+}
+
+function createCallerAbortError(providerId) {
+  const error = new Error(`${providerId} caller aborted`);
+  error.name = 'AbortError';
+  error.code = 'CALLER_ABORTED';
+  return error;
 }
 
 // 按查询意图粗分类目: 技术/文档(it) · 时效/新闻(news) · 通用(general)。

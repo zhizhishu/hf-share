@@ -40,6 +40,12 @@ const envFlag = (name, fallback = false) => {
   if (process.env[name] === undefined) return fallback;
   return ['true', '1', 'yes', 'on'].includes(process.env[name].toLowerCase());
 };
+// Optional positive integer env override; undefined lets runtime.json (or the built-in
+// default inside resolveFusionConfig) win instead of coercing empty strings to 0.
+const parseOptionalPositiveInt = (value) => {
+  const parsed = Number.parseInt(value ?? '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+};
 const resolveTavilyProvider = () => {
   if (process.env.TAVILY_PROVIDER || process.env.TAVILY_MODE) {
     return process.env.TAVILY_PROVIDER ?? process.env.TAVILY_MODE;
@@ -60,6 +66,9 @@ const { app, monitoring } = createApp({
   grokApiUrl: process.env.GROK_API_URL ?? runtimeConfig.grokApiUrl,
   grokApiKey: process.env.GROK_API_KEY ?? runtimeConfig.grokApiKey,
   grokModel: process.env.GROK_MODEL ?? runtimeConfig.grokModel,
+  grokReasoningEffort: process.env.GROK_REASONING_EFFORT ?? runtimeConfig.grokReasoningEffort,
+  grokTotalTimeoutMs: parseOptionalPositiveInt(process.env.GROK_SUMMARY_TIMEOUT_MS) ?? runtimeConfig.grokTotalTimeoutMs,
+  grokIdleTimeoutMs: parseOptionalPositiveInt(process.env.GROK_IDLE_TIMEOUT_MS) ?? runtimeConfig.grokIdleTimeoutMs,
   grokSystemPrompt: process.env.GROK_SYSTEM_PROMPT ?? runtimeConfig.grokSystemPrompt,
   perplexityApiUrl: process.env.PERPLEXITY_API_URL ?? runtimeConfig.perplexityApiUrl,
   perplexityApiKey: process.env.PERPLEXITY_API_KEY ?? runtimeConfig.perplexityApiKey,

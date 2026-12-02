@@ -10,8 +10,48 @@ const DEFAULT_TAVILY_API_URL = 'https://api.tavily.com';
 const DEFAULT_TAVILY_MCP_URL = 'https://tavily.ivanli.cc/mcp';
 const DEFAULT_FIRECRAWL_API_URL = 'https://api.firecrawl.dev/v2';
 const DEFAULT_TIMEOUT_MS = 60_000;
+export const DEFAULT_GROK_REASONING_EFFORT = 'high';
+export const DEFAULT_GROK_IDLE_TIMEOUT_MS = 30_000;
+export const DEFAULT_GROK_TOTAL_TIMEOUT_MS = 180_000;
+const GROK_EFFORT_VALUES = Object.freeze(['low', 'medium', 'high', 'xhigh', 'off']);
+const GROK_TIMEOUT_CODES = Object.freeze([
+  'GROK_TTFB_TIMEOUT',
+  'GROK_STREAM_IDLE_TIMEOUT',
+  'GROK_TOTAL_TIMEOUT'
+]);
+const NO_NON_STREAM_FALLBACK_CODES = Object.freeze(new Set([
+  'CALLER_ABORTED',
+  'GROK_TTFB_TIMEOUT',
+  'GROK_STREAM_IDLE_TIMEOUT',
+  'GROK_TOTAL_TIMEOUT',
+  'GROK_REASONING_ONLY',
+  'GROK_TRUNCATED'
+]));
+const NO_NON_STREAM_FALLBACK_STATUS = Object.freeze(new Set([
+  400, 401, 403, 404, 422, 429, 500, 502, 503, 504
+]));
+const NON_STREAM_FALLBACK_STATUS = Object.freeze(new Set([406, 415, 501]));
 const TAVILY_PROVIDER_REST = 'rest';
 const TAVILY_PROVIDER_MCP = 'mcp';
+
+// Reasoning effort is a Grok-only knob: empty/unknown values inherit the default 'high'
+// so long synthesis keeps thinking budget; an explicit 'off' is preserved verbatim.
+export function normalizeReasoningEffort(value) {
+  const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!normalized) return DEFAULT_GROK_REASONING_EFFORT;
+  return GROK_EFFORT_VALUES.includes(normalized) ? normalized : DEFAULT_GROK_REASONING_EFFORT;
+}
+
+// Structured Grok failure with a stable code/reason pair so providerHealth can classify it
+// without inspecting (or leaking) upstream response bodies.
+export function makeGrokError(code, reason, message, { status, name } = {}) {
+  const error = new Error(message);
+  error.code = code;
+  error.grokReason = reason;
+  if (status !== undefined) error.status = status;
+  if (name) error.name = name;
+  return error;
+}
 
 export const DEFAULT_GROK_SYSTEM_PROMPT = [
   '你是 FusionSearch 的研究汇总助手。先直接回答用户的问题，再给支持关键结论的依据；默认用简体中文，用户另有语言要求时从其要求。',
@@ -41,6 +81,9 @@ export function resolveFusionConfig(config = {}) {
     grokApiUrl,
     grokApiKey,
     grokModel: applyModelSuffix(config.grokModel || DEFAULT_GROK_MODEL, grokApiUrl),
+    grokReasoningEffort: normalizeReasoningEffort(config.grokReasoningEffort),
+    grokIdleTimeoutMs: positiveOr(config.grokIdleTimeoutMs, DEFAULT_GROK_IDLE_TIMEOUT_MS),
+    grokTotalTimeoutMs: positiveOr(config.grokTotalTimeoutMs, DEFAULT_GROK_TOTAL_TIMEOUT_MS),
     tavilyEnabled,
     tavilyProvider,
     tavilyApiUrl,
@@ -69,6 +112,9 @@ export function getFusionPublicConfig(config = {}) {
   return {
     grokApiUrl: resolved.grokApiUrl,
     grokModel: resolved.grokModel,
+    grokReasoningEffort: resolved.grokReasoningEffort,
+    grokIdleTimeoutMs: resolved.grokIdleTimeoutMs,
+    grokTotalTimeoutMs: resolved.grokTotalTimeoutMs,
     tavilyEnabled: resolved.tavilyEnabled,
     tavilyProvider: resolved.tavilyProvider,
     tavilyApiUrl: resolved.tavilyApiUrl,
@@ -88,13 +134,25 @@ export function getFusionPublicConfig(config = {}) {
   };
 }
 
+// Fair fallback-chain budget: the primary candidate may use at most ~72% of the total,
+// leaving a real window for a faster secondary model to rescue the call.
+export function grokCandidateBudgetMs(totalTimeoutMs, index = 0, candidateCount = 1) {
+  const total = positiveOr(totalTimeoutMs, DEFAULT_GROK_TOTAL_TIMEOUT_MS);
+  if (index === 0 && Number(candidateCount) > 1) return Math.max(3000, Math.floor(total * 0.72));
+  return total;
+}
+
 export async function executeGrokWebSearch({
   config,
   query,
   platform = '',
   model = '',
   extraSources = 0,
-  timeoutMs = DEFAULT_TIMEOUT_MS
+  timeoutMs,
+  idleTimeoutMs,
+  reasoningEffort,
+  signal,
+  progress
 }) {
   const resolved = resolveFusionConfig(config);
   assertConfigured(resolved.grokApiUrl, 'Grok API URL 未配置');
@@ -117,35 +175,97 @@ export async function executeGrokWebSearch({
     ]
   };
 
-  // Grok 合成默认走流式：token 持续回流，连接不空闲，绕开中转代理 ~60s 空闲掐断长思考请求。
-  // 流式握手 / 解析失败或服务端不支持 SSE 时，自动降级为一次性非流式请求，结果与旧版一致。
-  //
-  // 多模型降级共享同一个 timeoutMs 预算：主模型用满预算就不再降级，避免"每个候选各等一遍"
-  // 累积超时撞爆 MCP 客户端 ~60s 硬超时。
+  // 两段式超时：idle 只管“多久没新字节”，total 管“整个请求最长多久”。
+  // 长思考只要持续回流 token 就不会被 idle 剃掉；真正停顿/total 超限才降级。
+  const totalTimeoutMs = positiveOr(
+    timeoutMs,
+    resolved.grokTotalTimeoutMs ?? DEFAULT_GROK_TOTAL_TIMEOUT_MS
+  );
+  const effectiveIdleMs = Math.min(
+    positiveOr(idleTimeoutMs, resolved.grokIdleTimeoutMs ?? DEFAULT_GROK_IDLE_TIMEOUT_MS),
+    totalTimeoutMs
+  );
+  const effectiveEffort = normalizeReasoningEffort(reasoningEffort ?? resolved.grokReasoningEffort);
+  const chatUrl = `${trimSlash(resolved.grokApiUrl)}/chat/completions`;
+  const headers = authHeaders(resolved.grokApiKey);
+
   let data;
   let lastErr;
   let usedModel = modelCandidates[0] || resolved.grokModel;
   const budgetStart = Date.now();
-  for (let i = 0; i < modelCandidates.length; i += 1) {
-    const remaining = timeoutMs - (Date.now() - budgetStart);
-    if (i > 0 && remaining < 3000) break;   // 预算不够再降级了(总不超 timeoutMs)
-    try {
-      data = await postChatWithStreamFallback(`${trimSlash(resolved.grokApiUrl)}/chat/completions`, {
-        headers: authHeaders(resolved.grokApiKey),
-        body: { ...basePayload, model: modelCandidates[i] },
-        timeoutMs: i === 0 ? timeoutMs : Math.max(remaining, 3000)
-      });
-      usedModel = modelCandidates[i];
-      break;
-    } catch (err) {
-      lastErr = err;
+
+  const runCandidates = async () => {
+    for (let i = 0; i < modelCandidates.length; i += 1) {
+      // 调用方取消：立即停止候选链，不把取消误报成渠道故障。
+      if (signal?.aborted) {
+        throw makeGrokError('CALLER_ABORTED', 'cancelled', 'Grok 请求已被调用方取消', { name: 'AbortError' });
+      }
+      const remaining = totalTimeoutMs - (Date.now() - budgetStart);
+      if (i > 0 && remaining < 3000) break;   // 预算不够再降级了(总不超 totalTimeoutMs)
+
+      // 公平的降级预算：主模型只拿 72%，给次模型留出真正可用的救援窗口，
+      // 而不是主模型吃满预算后次模型没时间启动。
+      const candidateBudgetMs = i === 0
+        ? grokCandidateBudgetMs(totalTimeoutMs, 0, modelCandidates.length)
+        : Math.max(1, remaining);
+      // 主模型因超时失败时，次模型去掉 reasoning_effort 走快速救援（关闭长思考）。
+      const lastCode = String(lastErr?.code || '').toUpperCase();
+      const candidateEffort = i > 0 && GROK_TIMEOUT_CODES.includes(lastCode) ? '' : effectiveEffort;
+      let body = { ...basePayload, model: modelCandidates[i] };
+      if (candidateEffort && candidateEffort !== 'off') body.reasoning_effort = candidateEffort;
+
+      try {
+        data = await postChatWithStreamFallback(chatUrl, {
+          headers,
+          body,
+          totalTimeoutMs: candidateBudgetMs,
+          idleTimeoutMs: Math.min(effectiveIdleMs, candidateBudgetMs),
+          signal
+        });
+        usedModel = modelCandidates[i];
+        return;
+      } catch (err) {
+        if (signal?.aborted || err?.code === 'CALLER_ABORTED') throw err;
+
+        // 中转渠道不认识 reasoning_effort（400/422）时，同模型去掉该字段重试一次。
+        if ((err?.status === 400 || err?.status === 422) && Object.hasOwn(body, 'reasoning_effort')) {
+          const remainingAfterCompat = totalTimeoutMs - (Date.now() - budgetStart);
+          if (remainingAfterCompat >= 3000) {
+            body = { ...basePayload, model: modelCandidates[i] };
+            try {
+              data = await postChatWithStreamFallback(chatUrl, {
+                headers,
+                body,
+                totalTimeoutMs: remainingAfterCompat,
+                idleTimeoutMs: Math.min(effectiveIdleMs, remainingAfterCompat),
+                signal
+              });
+              usedModel = modelCandidates[i];
+              return;
+            } catch (retryErr) {
+              if (signal?.aborted || retryErr?.code === 'CALLER_ABORTED') throw retryErr;
+              lastErr = retryErr;
+              continue;
+            }
+          }
+        }
+        lastErr = err;
+      }
     }
-  }
+  };
+
+  // 心跳：Grok 长思考期间定期上报 progress，避免 MCP 客户端把请求当死连接超时。
+  await (progress?.withHeartbeat ? progress.withHeartbeat(runCandidates, 'Grok 汇总思考/生成中') : runCandidates());
   if (data === undefined) {
     throw lastErr || new Error('Grok 所有候选模型均失败');
   }
 
   const rawAnswer = extractChatContent(data);
+  // Non-stream fallback can return a syntactically valid but empty chat payload; surface it
+  // as the same structured degradation code instead of a silent empty answer.
+  if (!String(rawAnswer || '').trim()) {
+    throw makeGrokError('GROK_EMPTY_RESPONSE', 'empty_response', 'Grok 返回空内容');
+  }
   const split = splitAnswerAndSources(rawAnswer);
   const extra = extraSources > 0 ? await collectExtraSources(resolved, query, extraSources) : [];
   const sources = mergeSources(split.sources, extra);
@@ -154,7 +274,8 @@ export async function executeGrokWebSearch({
     content: split.answer || rawAnswer,
     model: usedModel,
     sources,
-    sourcesCount: sources.length
+    sourcesCount: sources.length,
+    telemetry: data?._telemetry || null
   };
 }
 
@@ -825,31 +946,103 @@ async function requestJson(url, { method, headers, body, signal, timeoutMs = DEF
 
 // Grok/OpenAI-compatible chat: stream-first, then fall back to one non-streaming call.
 // Returns a payload shaped like a normal chat-completion so extractChatContent stays unchanged.
-async function postChatWithStreamFallback(url, { headers, body, timeoutMs }) {
+// Non-stream fallback is deliberately narrow: timeouts, caller cancels, truncated/reasoning-only
+// responses and most HTTP errors must NOT be replayed (doubles latency and masks diagnostics).
+function shouldFallbackToNonStream(error) {
+  const code = String(error?.code || '').toUpperCase();
+  if (NO_NON_STREAM_FALLBACK_CODES.has(code)) return false;
+  const status = Number(error?.status);
+  if (Number.isInteger(status) && status > 0) {
+    if (NO_NON_STREAM_FALLBACK_STATUS.has(status)) return false;
+    return NON_STREAM_FALLBACK_STATUS.has(status);
+  }
+  // No HTTP status: SSE handshake/parse failure (non-SSE body, malformed stream) → retry once.
+  return true;
+}
+
+async function postChatWithStreamFallback(url, {
+  headers,
+  body,
+  totalTimeoutMs = DEFAULT_GROK_TOTAL_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_GROK_IDLE_TIMEOUT_MS,
+  signal
+} = {}) {
+  const budgetMs = positiveOr(totalTimeoutMs, DEFAULT_GROK_TOTAL_TIMEOUT_MS);
+  const startedAt = Date.now();
   try {
-    return await postChatStream(url, { headers, body, timeoutMs });
-  } catch {
-    return postJson(url, { headers, body: { ...body, stream: false }, timeoutMs });
+    return await postChatStream(url, { headers, body, totalTimeoutMs: budgetMs, idleTimeoutMs, signal });
+  } catch (error) {
+    if (!shouldFallbackToNonStream(error)) throw error;
+    if (signal?.aborted) {
+      throw makeGrokError('CALLER_ABORTED', 'cancelled', 'Grok 请求已被调用方取消', { name: 'AbortError' });
+    }
+    // Share the remaining wall-clock budget instead of starting a fresh one.
+    const remaining = Math.max(1000, budgetMs - (Date.now() - startedAt));
+    try {
+      return await postJson(url, {
+        headers,
+        body: { ...body, stream: false },
+        timeoutMs: remaining,
+        signal
+      });
+    } catch (fallbackError) {
+      if (signal?.aborted) {
+        throw makeGrokError('CALLER_ABORTED', 'cancelled', 'Grok 请求已被调用方取消', { name: 'AbortError' });
+      }
+      throw fallbackError;
+    }
   }
 }
 
-async function postChatStream(url, { headers, body, timeoutMs = DEFAULT_TIMEOUT_MS }) {
-  const controller = new AbortController();
-  // Idle timeout: abort only if no bytes arrive for timeoutMs, so a long-but-active stream
-  // is allowed to finish while a genuinely stalled connection still gives up and falls back.
-  let idleTimer;
+async function postChatStream(url, {
+  headers,
+  body,
+  totalTimeoutMs = DEFAULT_GROK_TOTAL_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_GROK_IDLE_TIMEOUT_MS,
+  signal
+} = {}) {
+  const budgetMs = positiveOr(totalTimeoutMs, DEFAULT_GROK_TOTAL_TIMEOUT_MS);
+  const idleMs = positiveOr(idleTimeoutMs, DEFAULT_GROK_IDLE_TIMEOUT_MS);
+  const startedAt = Date.now();
+
+  // Two independent controllers: idle aborts only on silence and is re-armed per chunk;
+  // total aborts once on the wall-clock cap. Keeping them separate is what lets an active
+  // long-thinking stream outlive idleTimeoutMs while a stalled one still fails fast.
+  const idleController = new AbortController();
+  const totalController = new AbortController();
+  let idleTimer = null;
+  let totalTimer = null;
+  let firstByteAt = 0;
+  let firstContentAt = 0;
+  let reasoningChunks = 0;
+  let contentChunks = 0;
+  let finishReason = '';
+  let receivedAnyChunk = false;
+  let content = '';
+  let activeReader = null;
+  const signals = [idleController.signal, totalController.signal];
+  if (signal) signals.push(signal);
+  const combinedSignal = AbortSignal.any(signals);
+  const abortReason = () => combinedSignal.reason || new DOMException('The operation was aborted', 'AbortError');
+
   const armIdle = () => {
-    clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => controller.abort(), timeoutMs);
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => idleController.abort(), idleMs);
   };
   armIdle();
+  totalTimer = setTimeout(() => totalController.abort(), budgetMs);
+
   try {
     const response = await fetch(url, {
       method: 'POST',
       headers: { ...headers, Accept: 'text/event-stream' },
       body: JSON.stringify({ ...body, stream: true }),
-      signal: controller.signal
+      signal: combinedSignal
     });
+    // Response headers arrived: this is the first byte for TTFB telemetry.
+    receivedAnyChunk = true;
+    if (!firstByteAt) firstByteAt = Date.now();
+
     if (!response.ok) {
       const text = await response.text().catch(() => '');
       const error = new Error(`POST ${url} 响应 ${response.status} ${response.statusText}`);
@@ -861,13 +1054,23 @@ async function postChatStream(url, { headers, body, timeoutMs = DEFAULT_TIMEOUT_
     // Server ignored stream=true and returned a normal JSON body → use it directly.
     if (!response.body || !contentType.includes('event-stream')) {
       const text = await response.text();
-      return text ? JSON.parse(text) : {};
+      const payload = text ? JSON.parse(text) : {};
+      if (payload && typeof payload === 'object') {
+        payload._telemetry = {
+          ttfbMs: firstByteAt ? Math.max(0, firstByteAt - startedAt) : null,
+          totalMs: Math.max(0, Date.now() - startedAt),
+          reasoningChunks: 0,
+          contentChunks: 0,
+          finishReason: payload?.choices?.[0]?.finish_reason || ''
+        };
+      }
+      return payload;
     }
+
     const reader = response.body.getReader();
+    activeReader = reader;
     const decoder = new TextDecoder();
     let buffer = '';
-    let content = '';
-    let finishReason = '';
     const consume = (line) => {
       const trimmed = line.trim();
       if (!trimmed.startsWith('data:')) return;
@@ -880,14 +1083,47 @@ async function postChatStream(url, { headers, body, timeoutMs = DEFAULT_TIMEOUT_
         return;
       }
       const choice = Array.isArray(chunk?.choices) ? chunk.choices[0] : null;
-      const piece = choice?.delta?.content ?? choice?.message?.content ?? '';
-      if (piece) content += piece;
+      const contentPiece = choice?.delta?.content ?? choice?.message?.content ?? '';
+      if (contentPiece) {
+        content += contentPiece;
+        contentChunks += 1;
+        if (!firstContentAt) firstContentAt = Date.now();
+      }
+      const reasoningPiece = choice?.delta?.reasoning_content ??
+        choice?.delta?.reasoning ??
+        choice?.message?.reasoning_content ??
+        choice?.message?.reasoning ??
+        '';
+      if (reasoningPiece) reasoningChunks += 1;
       if (choice?.finish_reason) finishReason = choice.finish_reason;
+      receivedAnyChunk = true;
+      if (!firstByteAt) firstByteAt = Date.now();
     };
+
     for (;;) {
-      const { done, value } = await reader.read();
+      // 不依赖上游 body 自己响应 abort：任一计时器/调用方 abort 都要立即结束 read。
+      const { done, value } = await new Promise((resolve, reject) => {
+        if (combinedSignal.aborted) {
+          reject(abortReason());
+          return;
+        }
+        const cleanup = () => combinedSignal.removeEventListener('abort', onAbort);
+        const onAbort = () => {
+          cleanup();
+          reject(abortReason());
+        };
+        combinedSignal.addEventListener('abort', onAbort, { once: true });
+        reader.read().then(
+          (result) => { cleanup(); resolve(result); },
+          (error) => { cleanup(); reject(error); }
+        );
+      });
       if (done) break;
       armIdle();
+      if (!receivedAnyChunk) {
+        receivedAnyChunk = true;
+        if (!firstByteAt) firstByteAt = Date.now();
+      }
       buffer += decoder.decode(value, { stream: true });
       let idx;
       while ((idx = buffer.indexOf('\n')) >= 0) {
@@ -896,15 +1132,52 @@ async function postChatStream(url, { headers, body, timeoutMs = DEFAULT_TIMEOUT_
       }
     }
     if (buffer) consume(buffer);
-    if (!content) throw new Error('流式响应为空');
-    return { choices: [{ message: { role: 'assistant', content }, finish_reason: finishReason }] };
+
+    if (!content.trim()) {
+      if (finishReason === 'length') {
+        throw makeGrokError('GROK_TRUNCATED', 'truncated', 'Grok 输出达到长度上限截断且未产出正文');
+      }
+      if (reasoningChunks > 0) {
+        throw makeGrokError('GROK_REASONING_ONLY', 'reasoning_only', 'Grok 仅输出思考过程，未产出正文');
+      }
+      throw makeGrokError('GROK_EMPTY_RESPONSE', 'empty_response', 'Grok 流式响应为空');
+    }
+
+    return {
+      choices: [{ message: { role: 'assistant', content }, finish_reason: finishReason }],
+      _telemetry: {
+        ttfbMs: firstByteAt ? Math.max(0, firstByteAt - startedAt) : null,
+        totalMs: Math.max(0, Date.now() - startedAt),
+        reasoningChunks,
+        contentChunks,
+        finishReason
+      }
+    };
   } catch (error) {
-    if (error?.name === 'AbortError') {
-      throw new Error('流式请求空闲超时');
+    if (signal?.aborted) {
+      throw makeGrokError('CALLER_ABORTED', 'cancelled', 'Grok 请求已被调用方取消', { name: 'AbortError' });
+    }
+    if (totalController.signal.aborted) {
+      throw makeGrokError(
+        'GROK_TOTAL_TIMEOUT',
+        'total_timeout',
+        receivedAnyChunk ? 'Grok 流式生成超过总时长上限' : 'Grok 请求超过总时长上限',
+        { name: 'TimeoutError' }
+      );
+    }
+    if (idleController.signal.aborted) {
+      if (!receivedAnyChunk) {
+        throw makeGrokError('GROK_TTFB_TIMEOUT', 'ttfb_timeout', 'Grok 上游首字超时（连接无响应）', { name: 'TimeoutError' });
+      }
+      throw makeGrokError('GROK_STREAM_IDLE_TIMEOUT', 'stream_idle_timeout', 'Grok 流式输出中途停顿超时', { name: 'TimeoutError' });
     }
     throw error;
   } finally {
-    clearTimeout(idleTimer);
+    if (idleTimer) clearTimeout(idleTimer);
+    if (totalTimer) clearTimeout(totalTimer);
+    if (activeReader && combinedSignal.aborted) {
+      try { activeReader.cancel().catch(() => {}); } catch { /* body already detached */ }
+    }
   }
 }
 
@@ -922,6 +1195,11 @@ function authHeaders(apiKey) {
 
 function assertConfigured(value, message) {
   if (!value) throw new Error(message);
+}
+
+function positiveOr(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
 }
 
 function trimSlash(value) {

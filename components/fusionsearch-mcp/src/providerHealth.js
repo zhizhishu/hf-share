@@ -75,8 +75,20 @@ export function classifyProviderError(error, extraSecrets = []) {
   const status = extractHttpStatus(error, rawMessage);
   const text = String(rawMessage || '');
 
-  if (upperCode === 'CUTOFF_CANCELLED' || (name === 'AbortError' && error?.isCutoffCancel === true)) {
+  if (upperCode === 'CUTOFF_CANCELLED' || upperCode === 'CALLER_ABORTED' || (name === 'AbortError' && error?.isCutoffCancel === true)) {
     return { errorType: 'cancelled', message, retryAfterMs: null };
+  }
+
+  // Structured Grok degradation codes. They carry their own errorType so a stalled or
+  // truncated synthesis never looks like a generic runtime failure (and never over-cools Grok).
+  if (upperCode === 'GROK_TTFB_TIMEOUT' || upperCode === 'GROK_STREAM_IDLE_TIMEOUT' || upperCode === 'GROK_TOTAL_TIMEOUT') {
+    return { errorType: 'timeout', message, retryAfterMs: null };
+  }
+  if (upperCode === 'GROK_REASONING_ONLY' || upperCode === 'GROK_TRUNCATED') {
+    return { errorType: 'quality_error', message, retryAfterMs: null };
+  }
+  if (upperCode === 'GROK_EMPTY_RESPONSE') {
+    return { errorType: 'provider_error', message, retryAfterMs: null };
   }
 
   if (upperCode === 'QUALITY_REJECTED') {
@@ -139,7 +151,20 @@ export function classifyProviderError(error, extraSecrets = []) {
 }
 
 // Upstream exception messages can contain arbitrary response bodies. Only publish classification and status.
+// Grok degradation codes get a fixed, audited description; everything else keeps the generic
+// `${errorType}` form so raw upstream bodies can never leak through this path.
+const SAFE_FAILURE_MESSAGES = Object.freeze({
+  GROK_TTFB_TIMEOUT: '渠道调用失败（timeout: ttfb，首字无响应）',
+  GROK_STREAM_IDLE_TIMEOUT: '渠道调用失败（timeout: stream_idle，流式停顿）',
+  GROK_TOTAL_TIMEOUT: '渠道调用失败（timeout: total_cap，超过总时长上限）',
+  GROK_REASONING_ONLY: '渠道调用失败（quality_error: reasoning_only，仅思考无正文）',
+  GROK_TRUNCATED: '渠道调用失败（quality_error: truncated，长度截断）',
+  GROK_EMPTY_RESPONSE: '渠道调用失败（provider_error: empty_response，返回空内容）'
+});
+
 export function describeProviderFailure(error, errorType = classifyProviderError(error).errorType) {
+  const code = String(error?.code || '').toUpperCase();
+  if (Object.hasOwn(SAFE_FAILURE_MESSAGES, code)) return SAFE_FAILURE_MESSAGES[code];
   const status = extractHttpStatus(error, error instanceof Error ? error.message : String(error ?? ''));
   const detail = status >= 100 && status <= 599 ? `${errorType}, HTTP ${status}` : errorType;
   return `渠道调用失败（${detail}）`;
@@ -459,13 +484,20 @@ function fingerprintPartsForProvider(id, config) {
         first('searchShModel') || DEFAULT_SEARCH2API_MODEL,
         first('searchShApiKey', 'search2apiApiKey', 'searchShCookie')
       ];
-    case 'grok':
+    case 'grok': {
+      // Missing/unknown effort resolves to the 'high' default, so an unset config and an
+      // explicit 'high' share a fingerprint (no pointless cooldown invalidation), while a
+      // real effort change does invalidate the old cooldown.
+      const rawEffort = String(first('grokReasoningEffort') || '').trim().toLowerCase();
+      const effort = ['low', 'medium', 'high', 'xhigh', 'off'].includes(rawEffort) ? rawEffort : 'high';
       return [
         id,
         first('grokApiUrl'),
         first('grokModel') || DEFAULT_GROK_MODEL,
+        effort,
         first('grokApiKey')
       ];
+    }
     case 'tavily': {
       const mcpToken = first('tavilyMcpToken', 'tavilyHikariToken');
       return [

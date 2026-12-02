@@ -6,6 +6,8 @@ export const SMART_STRATEGIES = {
     limit: 5,
     deep: false,
     summarize: true,
+    synthesisMaxChars: 16_000,
+    grokTimeoutMs: 180_000,
     searchOverrides: {}
   },
   deep: {
@@ -15,6 +17,8 @@ export const SMART_STRATEGIES = {
     limit: 8,
     deep: true,
     summarize: true,
+    synthesisMaxChars: 24_000,
+    grokTimeoutMs: 180_000,
     searchOverrides: {}
   },
   url_fetch: {
@@ -24,6 +28,8 @@ export const SMART_STRATEGIES = {
     limit: 5,
     deep: false,
     summarize: true,
+    synthesisMaxChars: 16_000,
+    grokTimeoutMs: 180_000,
     searchOverrides: {}
   },
   news_time: {
@@ -33,6 +39,8 @@ export const SMART_STRATEGIES = {
     limit: 6,
     deep: false,
     summarize: true,
+    synthesisMaxChars: 16_000,
+    grokTimeoutMs: 180_000,
     searchOverrides: {
       categories: 'news',
       time_range: 'week'
@@ -45,6 +53,8 @@ export const SMART_STRATEGIES = {
     limit: 6,
     deep: true,
     summarize: true,
+    synthesisMaxChars: 22_000,
+    grokTimeoutMs: 180_000,
     searchOverrides: {
       categories: 'it'
     }

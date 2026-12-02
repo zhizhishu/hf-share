@@ -1,5 +1,13 @@
+import {
+  computeRrfScores,
+  formatBudgetedSection,
+  normalizeUrlKey,
+  relevantExcerpt
+} from './evidenceExcerpt.js';
+
 const MAX_DESCRIPTION_LENGTH = 900;
 const MAX_CONTENT_LENGTH = 3000;
+const ADVISORY_EXCERPT_LENGTH = 2200;
 const TITLE_SIMILARITY_THRESHOLD = 0.86;
 
 export function normalizeEvidenceItems(provider, rawItems = [], options = {}) {
@@ -17,30 +25,82 @@ export function buildEvidencePipeline({
   evidenceBlocks = [],
   fetched = [],
   attempts = [],
-  limit = 10
+  limit = 10,
+  rankedSourceGroups = null
 } = {}) {
   // 相关性基准：query 分词后的 token 集（空 query 时为空集 → 不做相关性惩罚）。
   const queryTokens = tokenSet(query);
-  const normalizedSources = normalizeEvidenceItems('source', sources, { queryTokens });
+  const queryText = String(query || '').trim();
+  const sourceList = Array.isArray(sources) ? sources : [];
+  const fetchedList = Array.isArray(fetched) ? fetched : [];
+  const blockList = Array.isArray(evidenceBlocks) ? evidenceBlocks : [];
+  const hasUrlEvidence = sourceList.length > 0 || fetchedList.length > 0;
+
+  // AI 问答（Perplexity / Search-2api）是“解释性建议”，不是 URL 证据：
+  // 单独放 advisoryAnswers，按 provider 去重保留最长内容，并按 query 截取相关段。
+  const advisoryByProvider = new Map();
+  for (const block of blockList) {
+    const provider = String(block?.provider || '').trim();
+    if (provider !== 'perplexity' && provider !== 'search2api') continue;
+    const rawContent = cleanText(block?.content || block?.text || '');
+    if (!rawContent) continue;
+    const content = relevantExcerpt(rawContent, queryText, ADVISORY_EXCERPT_LENGTH);
+    const previous = advisoryByProvider.get(provider);
+    if (previous && previous.content.length >= content.length) continue;
+    advisoryByProvider.set(provider, {
+      provider,
+      title: cleanText(block?.title || ''),
+      content,
+      quality: block?.quality
+    });
+  }
+  const advisoryAnswers = Array.from(advisoryByProvider.values());
+
+  // 整段 provider 索引 dump（libresearch/serper/exa/tavily/fetch 的拼接文本）只在既无 URL 来源、
+  // 也无抓取正文时兜底当证据。否则同一批结果会被归一化两遍，prompt 体积翻倍且顺序失真。
+  const providersWithUrlItems = new Set(
+    [...sourceList, ...fetchedList]
+      .map((item) => String(item?.provider || '').trim())
+      .filter(Boolean)
+  );
+  const includeBlockAsItem = (block) => {
+    const provider = String(block?.provider || 'evidence').trim() || 'evidence';
+    if (!hasUrlEvidence) return true;
+    if (provider === 'perplexity' || provider === 'search2api') return false;
+    // Fetched pages are already the canonical URL evidence; a generic 'fetch' dump is never
+    // an independent source once that evidence exists.
+    if (provider === 'fetch') return false;
+    return !providersWithUrlItems.has(provider);
+  };
+  const itemBlocks = blockList.filter(includeBlockAsItem);
+
+  // RRF：按每个 provider 的原始排序累加 1/(60+rank)。同 URL 多源命中会获得跨源加权。
+  const rrfGroups = Array.isArray(rankedSourceGroups) && rankedSourceGroups.length
+    ? rankedSourceGroups
+    : groupSourcesByProvider(sourceList);
+  const rrfScores = computeRrfScores(rrfGroups, 60);
+  const normalizeOptions = { queryTokens, query: queryText, rrfScores };
+
+  const normalizedSources = normalizeEvidenceItems('source', sourceList, normalizeOptions);
   const normalizedFetched = normalizeEvidenceItems(
     'fetch',
-    fetched.map((item) => ({
+    fetchedList.map((item) => ({
       ...item,
       content: item.content || item.preview,
       fetched: true
     })),
-    { queryTokens }
+    { ...normalizeOptions, fetched: true }
   );
   const normalizedBlocks = normalizeEvidenceItems(
     'evidence',
-    evidenceBlocks.map((block, index) => ({
+    itemBlocks.map((block, index) => ({
       title: block.title || block.provider || `Evidence ${index + 1}`,
       provider: block.provider || 'evidence',
       content: block.content || block.text || String(block || ''),
       description: block.description || '',
       quality: block.quality
     })),
-    { queryTokens }
+    normalizeOptions
   );
 
   const merged = mergeEvidenceItems(
@@ -54,54 +114,75 @@ export function buildEvidencePipeline({
   return {
     query: String(query || '').trim(),
     items: merged,
-    evidenceBlocks,
-    fetched,
+    // evidenceBlocks 原样保留：调用方/测试仍需要按 provider 读取原始块。
+    evidenceBlocks: blockList,
+    fetched: fetchedList,
     attempts,
     crossCheck,
-    confidence: crossCheck.confidence
+    confidence: crossCheck.confidence,
+    advisoryAnswers
   };
 }
 
-export function buildResearchSynthesisPrompt(pipeline) {
-  const evidenceLines = pipeline.items.slice(0, 12).map((item, index) => [
-    `Evidence ${index + 1}`,
-    `Title: ${item.title || 'Untitled'}`,
-    item.url ? `URL: ${item.url}` : '',
-    `Providers: ${item.matchedProviders.join(', ')}`,
-    `Score: ${item.score.toFixed(2)}`,
-    `Relevance: ${(item.relevance ?? 0).toFixed(2)}`,
-    item.description ? `Summary: ${item.description.slice(0, MAX_DESCRIPTION_LENGTH)}` : '',
-    item.content ? `Content excerpt: ${item.content.slice(0, MAX_CONTENT_LENGTH)}` : ''
-  ].filter(Boolean).join('\n'));
-
-  return [
-    `User question: ${pipeline.query}`,
+export function buildResearchSynthesisPrompt(pipeline, { maxPromptChars = 18_000 } = {}) {
+  const cap = Number.isFinite(Number(maxPromptChars)) && Number(maxPromptChars) > 0
+    ? Math.floor(Number(maxPromptChars))
+    : 18_000;
+  const crossCheck = pipeline?.crossCheck || {
+    confidence: 'low', reasons: [], topCorroboration: [], singleSourceTopCount: 0
+  };
+  const headerText = [
+    `User question: ${pipeline?.query || ''}`,
     '',
     'You are FusionSearch Orchestrator. Answer in Chinese unless the user asks otherwise.',
     'Use only the evidence below. Cross-check important factual claims across independent providers.',
     'State confidence as High, Medium, or Low. If evidence conflicts or is single-source, say so explicitly.',
     '',
     'Provider status:',
-    formatAttemptSummary(pipeline.attempts),
+    formatAttemptSummary(pipeline?.attempts),
     '',
-    `Cross-check confidence: ${pipeline.crossCheck.confidence}`,
-    `Cross-check reasons: ${pipeline.crossCheck.reasons.join('; ') || 'No specific reason'}`,
+    `Cross-check confidence: ${crossCheck.confidence}`,
+    `Cross-check reasons: ${(crossCheck.reasons || []).join('; ') || 'No specific reason'}`,
     '',
     'Per-evidence corroboration (top ranked, independent source support):',
-    formatTopCorroboration(pipeline.crossCheck.topCorroboration),
-    pipeline.crossCheck.singleSourceTopCount
-      ? `单源警告: top ${pipeline.crossCheck.topCorroboration.length} 条证据中有 ${pipeline.crossCheck.singleSourceTopCount} 条仅单源支持，下结论时请注明独立佐证不足。`
+    formatTopCorroboration(crossCheck.topCorroboration),
+    crossCheck.singleSourceTopCount
+      ? `单源警告: top ${(crossCheck.topCorroboration || []).length} 条证据中有 ${crossCheck.singleSourceTopCount} 条仅单源支持，下结论时请注明独立佐证不足。`
       : '',
     '',
-    'Ranked evidence:',
-    evidenceLines.join('\n\n---\n\n') || 'No normalized evidence.',
-    '',
-    'Raw evidence blocks:',
-    formatRawEvidenceBlocks(pipeline.evidenceBlocks)
-  ].join('\n');
+    'Ranked evidence:'
+  ].filter((line) => line !== undefined && line !== null).join('\n');
+
+  // 固定预留两个 section 标题/分隔符的字符数，保证最终 prompt 不超 maxPromptChars。
+  const SECTION_LABEL_RESERVE = 120;
+  const { itemsText, advisoryText } = formatBudgetedSection({
+    items: (pipeline?.items || []).slice(0, 12),
+    advisoryAnswers: pipeline?.advisoryAnswers || [],
+    headerText,
+    maxChars: Math.max(0, cap - SECTION_LABEL_RESERVE),
+    query: pipeline?.query || ''
+  });
+
+  const sections = [headerText];
+  if (advisoryText) {
+    sections.push(`AI advisory answers (Perplexity / Search-2api; cite only when corroborated):\n${advisoryText}`);
+  }
+  sections.push(itemsText || 'No normalized evidence.');
+  const prompt = sections.join('\n\n');
+  // 极端小的预算下保留 graceful 截断，而不是返回超长 prompt 撞客户端超时。
+  return prompt.length <= cap ? prompt : prompt.slice(0, cap);
 }
 
-export function buildFetchSynthesisPrompt({ url, question = '', content = '', attempts = [] } = {}) {
+export function buildFetchSynthesisPrompt({
+  url,
+  question = '',
+  content = '',
+  attempts = [],
+  maxContentChars = 12_000
+} = {}) {
+  const limit = Number.isFinite(Number(maxContentChars)) && Number(maxContentChars) > 0
+    ? Math.floor(Number(maxContentChars))
+    : 12_000;
   return [
     `URL: ${url}`,
     question ? `User question: ${question}` : 'Task: Summarize the page and extract key facts.',
@@ -113,66 +194,103 @@ export function buildFetchSynthesisPrompt({ url, question = '', content = '', at
     formatAttemptSummary(attempts),
     '',
     'Fetched content:',
-    String(content || '').slice(0, 12_000)
+    relevantExcerpt(String(content || ''), question || url, limit)
   ].join('\n');
 }
 
-export function formatEvidencePipeline(pipeline) {
-  const lines = [
+export function formatEvidencePipeline(pipeline, { maxChars = 20_000 } = {}) {
+  const cap = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0
+    ? Math.floor(Number(maxChars))
+    : 20_000;
+  const crossCheck = pipeline?.crossCheck || {
+    confidence: 'low', reasons: [], providerCoverage: [], topCorroboration: []
+  };
+  const items = Array.isArray(pipeline?.items) ? pipeline.items : [];
+  const headerLines = [
     '# Fusion Orchestrator Evidence Pipeline',
-    pipeline.query ? `查询: ${pipeline.query}` : '',
-    `置信度: ${pipeline.crossCheck.confidence}`,
-    `证据数量: ${pipeline.items.length}`,
+    pipeline?.query ? `查询: ${pipeline.query}` : '',
+    `置信度: ${crossCheck.confidence}`,
+    `证据数量: ${items.length}`,
     '',
     '## Provider 覆盖',
-    ...pipeline.crossCheck.providerCoverage.map((item) => (
+    ...(crossCheck.providerCoverage || []).map((item) => (
       `- ${item.provider}: ${item.status}; evidence=${item.evidenceCount}; ${item.message || 'ok'}`
     )),
     '',
     '## 交叉验证',
-    ...pipeline.crossCheck.reasons.map((reason) => `- ${reason}`),
-    ...(pipeline.crossCheck.topCorroboration?.length
+    ...(crossCheck.reasons || []).map((reason) => `- ${reason}`),
+    ...(crossCheck.topCorroboration?.length
       ? [
           '',
           '## 逐条佐证 (前 5 条)',
-          ...pipeline.crossCheck.topCorroboration.map((item, index) => (
+          ...crossCheck.topCorroboration.map((item, index) => (
             `- [${index + 1}] ${item.title} — 佐证: ${item.providerCount} 源 (${item.providers.join(', ') || '未知'})`
           ))
         ]
       : []),
     '',
     '## 排序证据'
-  ].filter(Boolean);
+  ].filter((line) => line !== undefined && line !== null && line !== '');
+  const header = headerLines.join('\n');
+  const remaining = Math.max(0, cap - header.length);
+  const perItem = items.length ? Math.floor(remaining / items.length) : 0;
 
-  pipeline.items.forEach((item, index) => {
-    lines.push(
+  const output = [header];
+  items.forEach((item, index) => {
+    const description = String(item?.description || '').trim();
+    const content = String(item?.content || '').trim();
+    const duplicated = Boolean(description && content && (description === content || content.startsWith(description)));
+    const lines = [
       `### ${index + 1}. ${item.title || item.url || 'Untitled evidence'}`,
       item.url ? `URL: ${item.url}` : '',
-      `Provider: ${item.matchedProviders.join(', ')}`,
-      `Score: ${item.score.toFixed(2)}`,
-      `相关性: ${(item.relevance ?? 0).toFixed(2)}`,
-      item.description ? `摘要: ${item.description}` : '',
-      item.content ? `内容片段: ${item.content.slice(0, 900)}` : ''
-    );
+      `Provider: ${(item.matchedProviders || []).join(', ')}`,
+      `Score: ${Number(item.score || 0).toFixed(2)}`,
+      `相关性: ${Number(item.relevance ?? 0).toFixed(2)}`
+    ];
+    // 同一段文字只在“摘要 / 内容片段”里渲染一次：content 包含 description 时优先渲染 content。
+    if (content) {
+      const bodyBudget = Math.max(0, perItem - 160);
+      const excerpt = bodyBudget > 0 && content.length > bodyBudget
+        ? relevantExcerpt(content, pipeline?.query || '', bodyBudget)
+        : content;
+      const repeatsSummary = Boolean(
+        description && !duplicated && (excerpt === description || excerpt.startsWith(description))
+      );
+      if (description && !duplicated && !repeatsSummary) lines.push(`摘要: ${description}`);
+      lines.push(`内容片段: ${excerpt}`);
+    } else if (description) {
+      lines.push(`摘要: ${description}`);
+    }
+    output.push(lines.filter(Boolean).join('\n'));
   });
 
-  return lines.filter(Boolean).join('\n');
+  const text = output.join('\n');
+  return text.length <= cap ? text : text.slice(0, cap);
 }
 
 function normalizeEvidenceItem(provider, item, index, options) {
   const rawProvider = item?.provider || provider;
   const title = cleanText(item?.title || item?.name || item?.heading || '');
   const url = cleanUrl(item?.url || item?.href || item?.link || '');
-  const description = cleanText(
-    item?.description || item?.contentSnippet || item?.snippet || item?.summary || item?.content || ''
-  ).slice(0, MAX_DESCRIPTION_LENGTH);
-  const content = cleanText(item?.content || item?.text || '').slice(0, MAX_CONTENT_LENGTH);
+  // description 只取真正的摘要字段：旧版把 item.content 也回填进 description，
+  // 导致同一段正文既当摘要又当内容片段写进 Grok prompt（体积翻倍、权重失真）。
+  const snippet = cleanText(
+    item?.description || item?.contentSnippet || item?.snippet || item?.summary || ''
+  );
+  const rawContent = cleanText(item?.content || item?.text || '');
+  let description = snippet.slice(0, MAX_DESCRIPTION_LENGTH);
+  // 正文按 query 相关性截取，而不是无差别劈头取前 3000 字。
+  const content = rawContent ? relevantExcerpt(rawContent, options?.query || '', MAX_CONTENT_LENGTH) : '';
+  if (description && content && (description === content || content.startsWith(description))) {
+    description = '';
+  }
   const fetched = Boolean(options.fetched || item?.fetched || item?.provider === 'fetch');
   const quality = item?.quality === 'suspect' ? 'suspect' : undefined;
   const normalizedUrl = normalizeUrlKey(url);
   const idSeed = normalizedUrl || normalizeTitleKey(title) || `${rawProvider}-${index}`;
   const queryTokens = options?.queryTokens;
   const relevance = computeRelevance({ title, description, content }, queryTokens);
+  const rrfScore = normalizedUrl ? (options?.rrfScores?.get(normalizedUrl) || 0) : 0;
   const signals = {
     hasUrl: Boolean(url),
     hasTitle: Boolean(title),
@@ -190,8 +308,15 @@ function normalizeEvidenceItem(provider, item, index, options) {
     description,
     content,
     relevance,
+    rrfScore,
     quality,
-    score: scoreEvidence({ signals, matchedProviders: [String(rawProvider || provider)], relevance, quality }, queryTokens),
+    score: scoreEvidence({
+      signals,
+      matchedProviders: [String(rawProvider || provider)],
+      relevance,
+      quality,
+      rrfScore
+    }, queryTokens),
     signals,
     matchedProviders: [String(rawProvider || provider)]
   };
@@ -241,6 +366,7 @@ function mergeInto(target, item) {
   if (item.description.length > target.description.length) target.description = item.description;
   if (item.content.length > target.content.length) target.content = item.content;
   if (item.quality === 'suspect') target.quality = 'suspect';
+  target.rrfScore = Math.max(target.rrfScore || 0, item.rrfScore || 0);
   target.signals = {
     hasUrl: target.signals.hasUrl || item.signals.hasUrl,
     hasTitle: target.signals.hasTitle || item.signals.hasTitle,
@@ -364,13 +490,16 @@ function scoreEvidence(item, queryTokens) {
   const providerBonus = Math.max(0, providers.size - 1) * 1.4;
   const descriptionBonus = Math.min((item.description || '').length / 260, 1.2);
   const contentBonus = Math.min((item.content || '').length / 900, 1.8);
+  // RRF 跨源加权：同一 URL 被多个 provider 排在前列时提升结构分，上限 1.2（不盖过正文/抓取信号）。
+  const rrfBonus = Math.min((item.rrfScore || 0) * 20, 1.2);
   const structural = 1 +
     providerBonus +
     (item.signals?.hasUrl ? 0.7 : 0) +
     (item.signals?.hasTitle ? 0.3 : 0) +
     descriptionBonus +
     contentBonus +
-    (item.signals?.fetched ? 1.2 : 0);
+    (item.signals?.fetched ? 1.2 : 0) +
+    rrfBonus;
   // 相关性乘数：完全无关 ×0.4、完全相关 ×1.3。此前纯结构分（长度/多源/抓取）
   // 会让"又长又无关"的内容稳压"短而准"的证据 —— 多源聚合出垃圾的主因之一。
   const relevance = item.relevance ?? computeRelevance(item, queryTokens);
@@ -399,13 +528,15 @@ function formatAttemptSummary(attempts = []) {
   )).join('\n');
 }
 
-function formatRawEvidenceBlocks(blocks = []) {
-  if (!blocks.length) return 'No raw evidence blocks.';
-  return blocks.map((block, index) => {
-    const label = block.provider || block.title || `Evidence block ${index + 1}`;
-    const content = block.content || block.text || String(block || '');
-    return `## ${label}\n${String(content).slice(0, MAX_CONTENT_LENGTH)}`;
-  }).join('\n\n---\n\n');
+// RRF 降级路径：调用方没传 rankedSourceGroups 时，按 provider 分组保留每组原始顺序。
+function groupSourcesByProvider(items = []) {
+  const groups = new Map();
+  for (const item of items) {
+    const provider = String(item?.provider || '').trim() || 'source';
+    if (!groups.has(provider)) groups.set(provider, []);
+    groups.get(provider).push(item);
+  }
+  return Array.from(groups.values());
 }
 
 function cleanText(value = '') {
@@ -419,19 +550,6 @@ function cleanUrl(value = '') {
     return new URL(raw).toString();
   } catch {
     return raw;
-  }
-}
-
-function normalizeUrlKey(value = '') {
-  if (!value) return '';
-  try {
-    const url = new URL(value);
-    url.hash = '';
-    url.searchParams.sort();
-    const pathname = url.pathname.replace(/\/+$/u, '') || '/';
-    return `${url.hostname.toLowerCase()}${pathname}${url.search}`;
-  } catch {
-    return '';
   }
 }
 
