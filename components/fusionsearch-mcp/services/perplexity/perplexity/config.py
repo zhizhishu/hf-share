@@ -106,9 +106,13 @@ DEFAULT_FILE_UPLOAD_TIMEOUT: int = 180
 PERPLEXITY_EXIT_POOL_SIZE: int = _read_int_env("PERPLEXITY_EXIT_POOL_SIZE", 1, min_value=1)
 # 单发最多试几个出口(受 TOTAL_BUDGET 封顶，两者先到先停)；失败的指针跨请求持久、下发继续游走。
 PERPLEXITY_EXIT_MAX_RETRY: int = _read_int_env("PERPLEXITY_EXIT_MAX_RETRY", 5, min_value=1)
-# 单次尝试超时(秒)：good 实测~6s，设 15 足够且坏出口(500秒挂/hang)快弃。
+# 单次尝试超时(秒)：good 实测~6s，设 12 足够且坏出口(500秒挂/hang)更快放弃。
 PERPLEXITY_EXIT_ATTEMPT_TIMEOUT: int = _read_int_env(
-    "PERPLEXITY_EXIT_ATTEMPT_TIMEOUT", 15, min_value=MIN_TIMEOUT_SECONDS
+    "PERPLEXITY_EXIT_ATTEMPT_TIMEOUT", 12, min_value=MIN_TIMEOUT_SECONDS
+)
+# 切出口后暖场 /api/auth/session 超时(秒)：仅 best-effort，不让坏节点白拖 10s。
+PERPLEXITY_EXIT_PROBE_TIMEOUT: int = _read_int_env(
+    "PERPLEXITY_EXIT_PROBE_TIMEOUT", 4, min_value=2
 )
 # 单发总预算封顶(秒)：卡进调用方真实 abort(fusion/admin ~60s)内。get_search_timeout 默认 300
 # 远大于真实 abort，不封顶会一发试太久超预算(上轮栽点)。

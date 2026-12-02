@@ -400,3 +400,69 @@ function abortableSlowResponse(payload, delayMs, signal, asJson = false) {
     }, { once: true });
   });
 }
+
+// Controlled providers: no requests leave this process.
+function qualityFixture(t, { failAnswer = false, blocked = [] } = {}) {
+  const config = {searchEndpoint:'https://libre.test/search', defaultParams:{format:'json'}, searchShChatEndpoint:'https://search2api.test/chat', perplexityApiUrl:'https://perplexity.test', tavilyEnabled:true,tavilyProvider:'rest',tavilyApiUrl:'https://tavily.test',tavilyApiKey:'fixture',serperApiUrl:'https://serper.test',serperApiKey:'fixture',exaApiUrl:'https://exa.test',exaApiKey:'fixture'};
+  const signals = {}, timeline = [], citation = 'https://libre-1.example.test/typescript-narrowing'; let calls = 0;
+  const original = globalThis.fetch; t.after(() => {globalThis.fetch = original;});
+  globalThis.fetch = async (input, init={}) => {
+    const u = new URL(input), id = u.hostname.split('.')[0];
+    if (u.pathname === '/extract') { timeline.push('page-start'); const r = await delayedResponse({results:[{raw_content:'TypeScript page content 2026'}]},100); timeline.push('page-end'); return r; }
+    if (blocked.includes(id)) { signals[id] = init.signal; return abortableSlowResponse({},500,init.signal,true); }
+    const rows = makeSearchResults(id,8);
+    if (id === 'libre') return jsonResponse({results:rows});
+    if (id === 'tavily' || id === 'exa') return jsonResponse({results:rows});
+    if (id === 'serper') return jsonResponse({organic:rows.map(x=>({...x,link:x.url}))});
+    if (id === 'search2api' || id === 'perplexity') {
+      if (id === 'search2api') { calls++; if (failAnswer) return jsonResponse({},500); }
+      const r=await abortableSlowResponse({choices:[{message:{content:`TypeScript 2026 documentation [Spec](${citation})`}}]},120,init.signal,true);
+      timeline.push(id+'-end'); return r;
+    }
+    throw new Error('unexpected fixture destination');
+  };
+  return {run: opts => executeSmartResearch({config,input:'TypeScript narrowing',summarize:false,healthStore:createProviderHealthStore(),cutoffMs:30,aiCutoffMs:300,...opts}),signals,timeline,calls:()=>calls,citation};
+}
+test('AI answers enter evidence after index cutoff', async t => {
+  const f=qualityFixture(t,{blocked:['tavily']});const out=await f.run();
+  for (const id of ['search2api','perplexity']) assert.ok(out.pipeline.evidenceBlocks.some(b=>b.provider===id));
+  assert.equal(f.signals.tavily.aborted,true);
+});
+test('deep reading overlaps both AI answers and retains both pages', async t => {
+  const f=qualityFixture(t);const start=performance.now();const out=await f.run({deep:true});
+  t.diagnostic(`fixture ${Math.round(performance.now()-start)}ms; ${f.timeline.join(',')}; pages=${out.fetched.length}`);
+  assert.deepEqual(f.timeline.slice(0,2),['page-start','page-start']);assert.equal(out.fetched.filter(x=>x.ok).length,2);
+  for (const id of ['search2api','perplexity']) assert.ok(out.pipeline.evidenceBlocks.some(b=>b.provider===id));
+  assert.equal(f.calls(),1);assert.ok(out.sources.some(s=>s.url===f.citation));
+  assert.ok(out.pipeline.items.find(i=>i.url===f.citation)?.matchedProviders.includes('search2api'));
+});
+test('upstream rejection does not replay Search-2api request',async t=>{const f=qualityFixture(t,{failAnswer:true});const out=await f.run();assert.equal(f.calls(),1);assert.equal(out.attempts.find(x=>x.provider==='search2api').status,'down');});
+test('cutoff reaches each index HTTP transport',async t=>{
+  // At least two fast providers must settle before the cutoff is armed.
+  for (const id of ['tavily','serper','exa']) {const f=qualityFixture(t,{blocked:[id]});await f.run();assert.equal(f.signals[id].aborted,true,id);}
+});
+test('late failures cannot undo provider or global resets',()=>{
+  const s=createProviderHealthStore(), id='grok';for(const target of [id,id,undefined]){const gen=s.getGeneration(id);s.clearCooldown(target);assert.equal(s.recordFailure(id,'fp',new Error('HTTP 401'),[],{generation:gen}).stale,true);assert.equal(s.getCooldown(id,'fp').inCooldown,false);}
+});
+test('URL research auto returns short text directly, questions request synthesis',async t=>{
+  const orig=globalThis.fetch;t.after(()=>globalThis.fetch=orig);let grokCalls=0;
+  globalThis.fetch=async(u)=>{if(String(u).includes('grok.test')){grokCalls++;return jsonResponse({choices:[{message:{content:'fixture answer'}}]});}return new Response('Short fixture article.');};
+  const opts={input:'https://article.test/page',config:{grokApiUrl:'https://grok.test/v1',grokApiKey:'fixture',grokModel:'fixture'},summarize:'auto'};
+  const short=await executeSmartResearch(opts);assert.equal(short.summarize,false);assert.ok(short.summarySkippedReason);assert.equal(grokCalls,0);
+  const asked=await executeSmartResearch({...opts,question:'What does it say?'});assert.equal(asked.summarize,true);assert.ok(grokCalls>0);
+});
+
+test('Search-2api rejects HTTP 200 error frames without using partial output as evidence', async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  for (const body of ['data: {"choices":[{"delta":{"content":"partial fixture output"}}]}\n\ndata: {"choices":[{"finish_reason":"error","delta":{"content":"opaque-error-marker"}}]}\n\n', 'data: opaque-error-marker\n\n', '{"error":true,"content":"opaque-error-marker"}']) {
+    let calls = 0;
+    globalThis.fetch = async url => {
+      if (String(url) !== 'https://search2api.test/chat') throw new Error('Other fixture provider unavailable');
+      calls++; return new Response(body);
+    };
+    const result = await executeSmartResearch({config:{searchShChatEndpoint:'https://search2api.test/chat'},input:'local fixture',summarize:false,healthStore:createProviderHealthStore()});
+    assert.equal(calls,1);assert.equal(result.attempts.find(a=>a.provider==='search2api').status,'down');
+    assert.ok(!JSON.stringify(result).includes('opaque-error-marker'));assert.ok(!result.pipeline.evidenceBlocks.some(b=>b.provider==='search2api'));
+  }
+});

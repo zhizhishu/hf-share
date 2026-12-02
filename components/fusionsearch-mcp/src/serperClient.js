@@ -36,7 +36,7 @@ export async function executeSerperSearch({
   gl = '',
   hl = '',
   timeRange = '',
-  timeoutMs = DEFAULT_TIMEOUT_MS
+  signal, timeoutMs = DEFAULT_TIMEOUT_MS
 }) {
   const resolved = resolveSerperConfig(config);
   assertConfigured(resolved.hasSerperAccess, '未配置 SERPER_API_KEY，跳过 Serper');
@@ -49,7 +49,7 @@ export async function executeSerperSearch({
   const payload = await postJson(`${resolved.serperApiUrl}/search`, {
     headers: { 'X-API-KEY': resolved.serperApiKey },
     body,
-    timeoutMs
+    timeoutMs, signal
   });
 
   const sources = normalizeOrganic(payload);
@@ -112,7 +112,7 @@ function formatContent({ query, answer, sources }) {
   return lines.join('\n');
 }
 
-async function postJson(url, { headers, body, timeoutMs }) {
+async function postJson(url, { headers, body, timeoutMs, signal }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -120,7 +120,7 @@ async function postJson(url, { headers, body, timeoutMs }) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...headers },
       body: JSON.stringify(body),
-      signal: controller.signal
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
     });
     const text = await response.text();
     let payload = null;
@@ -144,6 +144,7 @@ async function postJson(url, { headers, body, timeoutMs }) {
     }
     return payload;
   } catch (error) {
+    if (signal?.aborted) throw error;
     if (error?.name === 'AbortError') {
       throw new Error('Serper 请求超时');
     }

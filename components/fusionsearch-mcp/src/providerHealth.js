@@ -170,6 +170,9 @@ export function createProviderHealthStore(options = {}) {
     settings.maxSoftCooldownMs = settings.softCooldownMs;
   }
   const records = new Map();
+  const versions = new Map();
+  let seq = 0, resetVersion = 0;
+  const getGeneration = id => versions.get(String(id)) ?? resetVersion;
 
   function now() {
     const value = Number(settings.clock());
@@ -190,14 +193,20 @@ export function createProviderHealthStore(options = {}) {
 
   function recordSuccess(providerId, fingerprint) {
     void fingerprint;
+    versions.set(String(providerId), ++seq);
     records.delete(String(providerId || ''));
   }
 
-  function recordFailure(providerId, fingerprint, error, extraSecrets = []) {
+  function recordFailure(providerId, fingerprint, error, extraSecrets = [], { generation } = {}) {
     const id = String(providerId || '');
     const fp = String(fingerprint ?? '');
     const classification = classifyProviderError(error, extraSecrets);
     const message = describeProviderFailure(error, classification.errorType);
+    if (generation !== undefined && generation !== getGeneration(id)) {
+      const current = records.get(id);
+      return { errorType: classification.errorType, message, stale: true, cooldownUntil: current?.cooldownUntil || null,
+        inCooldown: (current?.cooldownUntil || 0) > now(), failureCount: current?.failureCount || 0 };
+    }
     const currentTime = now();
     let record = records.get(id);
     if (!record || record.fingerprint !== fp) {
@@ -302,9 +311,11 @@ export function createProviderHealthStore(options = {}) {
   function clearCooldown(providerId) {
     if (providerId === undefined || providerId === null) {
       const count = records.size;
+      resetVersion = ++seq; versions.clear();
       records.clear();
       return count;
     }
+    versions.set(String(providerId), ++seq);
     return records.delete(String(providerId));
   }
 
@@ -351,6 +362,7 @@ export function createProviderHealthStore(options = {}) {
   }
 
   return Object.freeze({
+    getGeneration,
     recordSuccess,
     recordFailure,
     getCooldown,

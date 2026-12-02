@@ -20,12 +20,13 @@ DEFAULT_BASE_URL = "https://search.sh/api/search"
 # 导致失败或超时。这里改用【并发竞速】：每批同时打 _RACE_WIDTH 个出口，用第一个成功返回答案的、
 # 取消其余——只要一批里有一个好出口就成，且延迟取最快，把慢/坏节点对冲掉。
 _NODE_FAIL_COOLDOWN = 300.0   # 坏出口(502/proxy-error/连接失败)冷却，避免短期反复撞同一个
-_RACE_WIDTH = 3               # 维持在飞的出口并发数：同时试 N 个，用最先成功的一个
+_RACE_WIDTH = 4               # 维持在飞的出口并发数：同时试 N 个，用最先成功的一个
 _MAX_ATTEMPTS = 12            # 单次请求最多动用几个出口(滚动补位，兜配额用尽/坏出口)
 _PROXY_ERROR_MARKERS = ("upstream request failed", "proxy authentication failed", "bad gateway")
-# 出口超时：connect 8s 连不上快切；read 28s 容忍 search.sh 深搜(正常 8~25s 出答案)；
+# 出口超时：connect 6s 连不上快切；read 26s 容忍 search.sh 深搜(正常 8~25s 出答案)；
 # TOTAL 44s 全局封顶(配合 node 45s admin / 60s smart_research 硬超时留余量)。
-_HTTP_TIMEOUT = httpx.Timeout(connect=8.0, read=28.0, write=10.0, pool=8.0)
+_HTTP_TIMEOUT = httpx.Timeout(connect=6.0, read=26.0, write=10.0, pool=8.0)
+_HTTP_LIMITS = httpx.Limits(max_connections=16, max_keepalive_connections=8)
 _TOTAL_DEADLINE = 44.0
 
 
@@ -181,7 +182,7 @@ class SearchProvider:
     def _cooldown(self, value: str, seconds: float) -> None:
         SearchProvider._cooldowns[value] = time.monotonic() + seconds
 
-    async def _fetch_one(self, idx: int, request_body: dict) -> str:
+    async def _fetch_one(self, client: httpx.AsyncClient, idx: int, request_body: dict) -> str:
         """向单个出口发一次完整请求，成功返回答案文本；失败(429/5xx/proxy-error/超时/空)抛 _ExitError。
 
         竞速用：读到完整答案才算成功，中途被 cancel 时 async with 会关连接、不留悬挂。
@@ -192,49 +193,48 @@ class SearchProvider:
             headers[self.rotate_header] = value
 
         try:
-            async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-                async with client.stream("POST", self.base_url, headers=headers, json=request_body) as response:
-                    status = response.status_code
-                    if status == 429:  # 免费层当天 5 次用完 -> 冷却到次日重置
-                        self._cooldown(value, _seconds_to_utc_reset())
-                        raise _ExitError(f"exit {value or 'direct'}: 429 free-tier daily limit")
-                    if status in (403, 502, 503, 504):  # 坏出口 / 被拦 / 代理 upstream 挂
-                        self._cooldown(value, _NODE_FAIL_COOLDOWN)
-                        raise _ExitError(f"exit {value or 'direct'}: HTTP {status}")
-                    response.raise_for_status()
+            async with client.stream("POST", self.base_url, headers=headers, json=request_body) as response:
+                status = response.status_code
+                if status == 429:  # 免费层当天 5 次用完 -> 冷却到次日重置
+                    self._cooldown(value, _seconds_to_utc_reset())
+                    raise _ExitError(f"exit {value or 'direct'}: 429 free-tier daily limit")
+                if status in (403, 502, 503, 504):  # 坏出口 / 被拦 / 代理 upstream 挂
+                    self._cooldown(value, _NODE_FAIL_COOLDOWN)
+                    raise _ExitError(f"exit {value or 'direct'}: HTTP {status}")
+                response.raise_for_status()
 
-                    parts: List[str] = []
-                    last_answer = ""
-                    checked_first = False
-                    async for line in response.aiter_lines():
-                        if not line:
-                            continue
-                        if not checked_first:
-                            checked_first = True
-                            if any(mark in line.strip().lower() for mark in _PROXY_ERROR_MARKERS):
-                                self._cooldown(value, _NODE_FAIL_COOLDOWN)
-                                raise _ExitError(f"exit {value or 'direct'}: proxy upstream failed")
-                        try:
-                            data_json = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
+                parts: List[str] = []
+                last_answer = ""
+                checked_first = False
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
+                    if not checked_first:
+                        checked_first = True
+                        if any(mark in line.strip().lower() for mark in _PROXY_ERROR_MARKERS):
+                            self._cooldown(value, _NODE_FAIL_COOLDOWN)
+                            raise _ExitError(f"exit {value or 'direct'}: proxy upstream failed")
+                    try:
+                        data_json = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
 
-                        summary = data_json.get("summary")
-                        if summary:
-                            parts.append(summary)
+                    summary = data_json.get("summary")
+                    if summary:
+                        parts.append(summary)
 
-                        answer = data_json.get("answer")
-                        if isinstance(answer, str) and answer:
-                            delta = answer[len(last_answer):] if answer.startswith(last_answer) else answer
-                            last_answer = answer
-                            if delta:
-                                parts.append(delta)
+                    answer = data_json.get("answer")
+                    if isinstance(answer, str) and answer:
+                        delta = answer[len(last_answer):] if answer.startswith(last_answer) else answer
+                        last_answer = answer
+                        if delta:
+                            parts.append(delta)
 
-                    text = "".join(parts).strip()
-                    if not text:
-                        self._cooldown(value, _NODE_FAIL_COOLDOWN)
-                        raise _ExitError(f"exit {value or 'direct'}: empty response")
-                    return text
+                text = "".join(parts).strip()
+                if not text:
+                    self._cooldown(value, _NODE_FAIL_COOLDOWN)
+                    raise _ExitError(f"exit {value or 'direct'}: empty response")
+                return text
 
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
@@ -267,44 +267,45 @@ class SearchProvider:
         # 好出口——坏出口秒换、慢出口不阻塞后来者。全局 _TOTAL_DEADLINE 严格封顶。
         in_flight: Dict[Any, int] = {}   # task -> 出口 idx
         next_pos = 0
-
-        def _launch():
-            nonlocal next_pos
-            while len(in_flight) < _RACE_WIDTH and next_pos < len(candidates):
-                idx = candidates[next_pos]
-                next_pos += 1
-                in_flight[asyncio.create_task(self._fetch_one(idx, request_body))] = idx
-
-        _launch()
         winner: Optional[str] = None
-        try:
-            while in_flight:
-                remaining = _TOTAL_DEADLINE - (time.monotonic() - req_start)
-                if remaining <= 0:
-                    break
-                done, _pending = await asyncio.wait(
-                    set(in_flight), timeout=remaining, return_when=asyncio.FIRST_COMPLETED
-                )
-                if not done:  # 撞到全局时间预算
-                    break
-                for finished in done:
-                    in_flight.pop(finished, None)
-                    try:
-                        winner = finished.result()
-                        break
-                    except _ExitError as exc:
-                        last_err = str(exc)
-                    except Exception as exc:  # 兜底：非预期错误也别让整轮崩
-                        last_err = f"unexpected: {exc}"
-                if winner:
-                    break
-                _launch()  # 失败的已移除，补新出口维持 _RACE_WIDTH 个在飞
 
-        finally:
-            for pending in in_flight:
-                pending.cancel()
-            if in_flight:
-                await asyncio.gather(*in_flight, return_exceptions=True)
+        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT, limits=_HTTP_LIMITS) as client:
+            def _launch():
+                nonlocal next_pos
+                while len(in_flight) < _RACE_WIDTH and next_pos < len(candidates):
+                    idx = candidates[next_pos]
+                    next_pos += 1
+                    in_flight[asyncio.create_task(self._fetch_one(client, idx, request_body))] = idx
+
+            _launch()
+            try:
+                while in_flight:
+                    remaining = _TOTAL_DEADLINE - (time.monotonic() - req_start)
+                    if remaining <= 0:
+                        break
+                    done, _pending = await asyncio.wait(
+                        set(in_flight), timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if not done:  # 撞到全局时间预算
+                        break
+                    for finished in done:
+                        in_flight.pop(finished, None)
+                        try:
+                            winner = finished.result()
+                            break
+                        except _ExitError as exc:
+                            last_err = str(exc)
+                        except Exception as exc:  # 兜底：非预期错误也别让整轮崩
+                            last_err = f"unexpected: {exc}"
+                    if winner:
+                        break
+                    _launch()  # 失败的已移除，补新出口维持 _RACE_WIDTH 个在飞
+
+            finally:
+                for pending in in_flight:
+                    pending.cancel()
+                if in_flight:
+                    await asyncio.gather(*in_flight, return_exceptions=True)
 
         if winner:
             yield {"type": "content", "content": winner}

@@ -43,6 +43,7 @@ from .config import (
     MIN_TIMEOUT_SECONDS,
     PERPLEXITY_EXIT_MAX_RETRY,
     PERPLEXITY_EXIT_ATTEMPT_TIMEOUT,
+    PERPLEXITY_EXIT_PROBE_TIMEOUT,
     PERPLEXITY_EXIT_TOTAL_BUDGET,
     build_exit_pool,
     get_search_timeout,
@@ -274,7 +275,7 @@ class Client:
         self._session_idx = self._exit_idx
         # 新出口=新 IP，旧 cf_clearance 失效；暖一次 auth session 让 CF 重新放行（best-effort，算进 deadline）。
         try:
-            self._probe_session(timeout=10)
+            self._probe_session(timeout=PERPLEXITY_EXIT_PROBE_TIMEOUT)
         except Exception:
             pass
 

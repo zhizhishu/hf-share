@@ -248,6 +248,27 @@ class ClientResponseParsingTests(unittest.TestCase):
             },
         )
 
+    def test_timeout_defaults_and_ensure_session_probe_timeout(self):
+        from perplexity import config as pplx_config
+
+        self.assertEqual(pplx_config.PERPLEXITY_EXIT_ATTEMPT_TIMEOUT, 12)
+        self.assertEqual(pplx_config.PERPLEXITY_EXIT_PROBE_TIMEOUT, 4)
+
+        client = Client.__new__(Client)
+        client._exit_pool = ["socks5://att.pplx01:tok@127.0.0.1:2260"]
+        client._exit_idx = 0
+        client._session_idx = -1
+        client.session = None
+        probe_timeouts = []
+        client._build_session = lambda proxy_url: StubSession([])
+        client._probe_session = lambda timeout=10: probe_timeouts.append(timeout)
+
+        client._ensure_session()
+
+        self.assertEqual(probe_timeouts, [4])
+        self.assertEqual(client._session_idx, 0)
+        self.assertIsNotNone(client.session)
+
 
 if __name__ == "__main__":
     unittest.main()

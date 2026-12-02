@@ -37,7 +37,7 @@ export async function executeExaSearch({
   config,
   query,
   maxResults = DEFAULT_MAX_RESULTS,
-  timeoutMs = DEFAULT_TIMEOUT_MS
+  signal, timeoutMs = DEFAULT_TIMEOUT_MS
 }) {
   const resolved = resolveExaConfig(config);
   assertConfigured(resolved.hasExaAccess, '未配置 EXA_API_KEY，跳过 Exa');
@@ -50,7 +50,7 @@ export async function executeExaSearch({
       type: 'auto',
       contents: { text: { maxCharacters: DEFAULT_TEXT_CHARS } }
     },
-    timeoutMs
+    timeoutMs, signal
   });
 
   const sources = normalizeResults(payload);
@@ -117,7 +117,7 @@ function formatContent({ query, sources }) {
   return lines.join('\n');
 }
 
-async function postJson(url, { headers, body, timeoutMs }) {
+async function postJson(url, { headers, body, timeoutMs, signal }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -125,7 +125,7 @@ async function postJson(url, { headers, body, timeoutMs }) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...headers },
       body: JSON.stringify(body),
-      signal: controller.signal
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
     });
     const text = await response.text();
     let payload = null;
@@ -152,6 +152,7 @@ async function postJson(url, { headers, body, timeoutMs }) {
     }
     return payload;
   } catch (error) {
+    if (signal?.aborted) throw error;
     if (error?.name === 'AbortError') {
       throw new Error('Exa 请求超时');
     }

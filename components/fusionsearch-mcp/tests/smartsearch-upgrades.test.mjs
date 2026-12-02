@@ -687,3 +687,9 @@ test('/api/admin/keys/reveal 与 /api/admin/env-reveal 返回 Cache-Control: no-
     await res.text();
   }
 });
+
+test('default Grok prompt distinguishes independent sources and preserves a custom override', async () => {
+  const {DEFAULT_GROK_SYSTEM_PROMPT: prompt, resolveFusionConfig} = await import('../src/fusionClients.js');
+  assert.match(prompt,/独立出处/);assert.match(prompt,/\[来源标题\]\(URL\)/);assert.doesNotMatch(prompt,/MUST ULTRA|Use the search tool/i);
+  assert.equal(resolveFusionConfig({grokSystemPrompt:'custom fixture'}).grokSystemPrompt,'custom fixture');
+});
