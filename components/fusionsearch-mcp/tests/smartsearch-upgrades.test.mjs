@@ -5,8 +5,8 @@
 //   4. POST /api/admin/providers/:id/reset-cooldown —— 手动解除冷却
 //   5. /api/admin/keys/reveal 与 /api/admin/env-reveal —— Cache-Control: no-store
 //
-// 全部使用假的本地配置值；不触达任何真实上游（测试只打本地起的 express 实例的管理接口，
-// 不发起任何 provider 调用）。运行方式：node --test tests/smartsearch-upgrades.test.mjs
+// 使用合成配置，本地 Express 和受控 fetch stub；不触达真实上游。
+// 运行方式：node --test tests/smartsearch-upgrades.test.mjs
 // 依赖工兵 1 的 src/providerHealth.js（契约 §1 导出名）。
 
 import test, { before, after } from 'node:test';
@@ -16,7 +16,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { PROVIDER_PROFILES, getAllProviderProfiles, getProviderProfile } from '../src/providerProfiles.js';
-import { buildMonitoringSnapshot, createMonitoringState } from '../src/monitoring.js';
+import { buildMonitoringSnapshot, createMonitoringState, runMonitoringProbe } from '../src/monitoring.js';
+import { getRecentMemoryLogs, logEvent, readLogEntries, subscribeLogs } from '../src/logger.js';
 import { createProviderHealthStore, computeProviderFingerprint, defaultProviderHealth } from '../src/providerHealth.js';
 import { createApp } from '../src/app.js';
 
@@ -183,6 +184,272 @@ test('monitor publishes safe diagnostics and ignores cancelled observations', ()
   assert.match(failure.message, /HTTP 500/);
   assert.ok(!failure.message.includes(bodyMarker));
   assert.ok(!failure.message.includes(credential));
+});
+
+async function fixtureApp(t, settings = {}) {
+  const { app } = createApp({ ...fakeConfig, logDir, ...settings });
+  const instance = app.listen(0, '127.0.0.1');
+  t.after(() => { instance.close(); instance.closeAllConnections(); });
+  await new Promise((resolve, reject) => { instance.once('listening', resolve); instance.once('error', reject); });
+  return `http://127.0.0.1:${instance.address().port}`;
+}
+
+async function fixtureLogin(origin) {
+  const response = await fetch(`${origin}/api/admin/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'fixture-login-only' }) });
+  assert.equal(response.status, 200);
+  await response.text();
+  return { Cookie: response.headers.get('set-cookie').split(';', 1)[0] };
+}
+
+async function fixtureStream(t, url, headers) {
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const response = await fetch(url, { headers, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4_000)]) });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /^text\/event-stream/u);
+  assert.equal(response.headers.get('cache-control'), 'no-store, no-transform');
+  assert.equal(response.headers.get('x-accel-buffering'), 'no');
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  return { abort: () => controller.abort(), async next() {
+    while (!buffer.includes('\n\n')) {
+      const { done, value } = await reader.read();
+      if (done) return null;
+      buffer += decoder.decode(value, { stream: true });
+    }
+    const boundary = buffer.indexOf('\n\n');
+    const frame = buffer.slice(0, boundary);
+    buffer = buffer.slice(boundary + 2);
+    return { event: /^event: (.+)$/mu.exec(frame)?.[1], data: JSON.parse(/^data: (.+)$/mu.exec(frame)?.[1] || 'null') };
+  } };
+}
+
+test('admin SSE authenticates, filters init/live, redacts values and closes on logout or disconnect', async (t) => {
+  const origin = await fixtureApp(t, { adminAuthEnabled: true, adminToken: 'fixture-login-only', sessionSecret: 'fixture-sse-secret' });
+  const endpoint = `${origin}/api/admin/logs/stream?level=warn&scope=probe`;
+  const denied = await fetch(endpoint);
+  assert.equal(denied.status, 401);
+  await denied.text();
+  const headers = await fixtureLogin(origin);
+  const opaque = ['fixture-bearer-opaque', 'fixture-query-opaque', 'fixture-cookie-opaque', 'fixture-url-user', 'fixture-url-password', 'fixture-body-opaque', 'fixture-secret-opaque', 'tvly-fixture-provider'];
+  const fixture = () => logEvent('warn', 'probe', `Synthetic event Bearer ${opaque[0]} https://${opaque[3]}:${opaque[4]}@example.test/path?key=${opaque[1]} ${opaque[7]} "api_key": "${opaque[6]}"\nCookie: name=${opaque[2]}`, {
+    provider: 'exa', action: 'search', status: 'down', responseTimeMs: 12, body: opaque[5], error: { response: opaque[5] }
+  });
+  const throwing = subscribeLogs(() => { throw new Error('listener fixture'); });
+  t.after(throwing);
+  const seed = fixture();
+  const stream = await fixtureStream(t, endpoint, headers);
+  const initial = await stream.next();
+  assert.equal(initial.event, 'init');
+  assert.ok(initial.data.length <= 40 && initial.data.some((entry) => entry.id === seed.id));
+  assert.ok(initial.data.every((entry) => entry.level === 'warn' && entry.scope === 'probe'));
+  logEvent('info', 'probe', 'Excluded level');
+  logEvent('warn', 'app', 'Excluded scope');
+  const fresh = fixture();
+  const live = await stream.next();
+  assert.equal(live.event, 'log');
+  assert.equal(live.data.id, fresh.id);
+  assert.deepEqual(live.data.details, { provider: 'exa', status: 'down', action: 'search', responseTimeMs: 12 });
+  const snapshots = [initial, live, getRecentMemoryLogs(40), await readLogEntries({ limit: 40 })];
+  for (const raw of opaque) assert.ok(!JSON.stringify(snapshots).includes(raw), `unexpected fixture value: ${raw}`);
+  // Simulate a pre-redaction disk row, without reading any external log file.
+  await fs.promises.appendFile(path.join(logDir, 'fusionsearch.log'), `${JSON.stringify({
+    ts: new Date().toISOString(), level: 'warn', scope: 'probe', message: opaque[5], details: { body: opaque[5] }
+  })}\n`);
+  const legacy = (await readLogEntries({ level: 'warn', scope: 'probe' })).find((entry) => entry.id.startsWith('legacy-'));
+  assert.ok(legacy);
+  assert.deepEqual(legacy.details, {});
+  assert.ok(!legacy.message.includes(opaque[5]));
+  const other = await fixtureStream(t, endpoint, headers);
+  await other.next();
+  other.abort();
+  await assert.rejects(other.next(), { name: 'AbortError' });
+  const logout = await fetch(`${origin}/api/admin/logout`, { method: 'POST', headers });
+  assert.equal(logout.status, 200);
+  assert.equal((await stream.next()).event, 'auth');
+  assert.equal(await stream.next(), null);
+});
+
+test('SSE connection cap releases slots after client disconnect', async (t) => {
+  const origin = await fixtureApp(t);
+  const endpoint = `${origin}/api/admin/logs/stream`;
+  const streams = await Promise.all(Array.from({ length: 20 }, () => fixtureStream(t, endpoint)));
+  await Promise.all(streams.map((stream) => stream.next()));
+  const excess = await fetch(endpoint);
+  assert.equal(excess.status, 503);
+  await excess.text();
+  streams.pop().abort();
+  let reopened;
+  for (let i = 0; i < 15 && !reopened; i++) {
+    const controller = new AbortController();
+    const response = await fetch(endpoint, { signal: controller.signal });
+    if (response.status === 200) { reopened = response.status; controller.abort(); }
+    else { await response.text(); await new Promise((resolve) => setTimeout(resolve, 15)); }
+  }
+  assert.equal(reopened, 200);
+  streams.forEach((stream) => stream.abort());
+});
+
+test('single probe validates options and provider, uses force with in-flight exclusion and short debounce', async (t) => {
+  const origin = await fixtureApp(t);
+  const original = globalThis.fetch;
+  let calls = 0;
+  let release;
+  let started;
+  const seeingCall = new Promise((resolve) => { started = resolve; });
+  globalThis.fetch = (url, options) => {
+    if (String(url).startsWith(`${origin}/`)) return original(url, options);
+    assert.equal(new URL(url).hostname, 'google.serper.dev');
+    assert.equal(JSON.parse(options.body).num, 1);
+    calls++;
+    started();
+    return new Promise((resolve) => { release = () => resolve(Response.json({ organic: [{ title: 'fixture', link: 'https://result.test/' }] })); });
+  };
+  t.after(() => { release?.(); globalThis.fetch = original; });
+  const post = (id, body) => fetch(`${origin}/api/admin/monitoring/probe/${id}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  for (const [provider, body] of [['bogus', {}], ['serper', { force: 'true' }], ['serper', { deep: true, url: 'https://not-used.test/' }]]) {
+    const response = await post(provider, body);
+    assert.equal(response.status, 400);
+    await response.text();
+  }
+  const operation = post('serper', { force: true, deep: true });
+  await seeingCall;
+  const busy = await (await post('serper', { force: true, deep: true })).json();
+  assert.equal(busy.probe.skipped, true);
+  assert.match(busy.probe.reason, /正在运行/u);
+  release();
+  const finished = await (await operation).json();
+  assert.deepEqual(finished.probe.results.map(({ provider }) => provider), ['serper']);
+  const serper = finished.services.find(({ id }) => id === 'serper');
+  assert.deepEqual(serper.history.map(({ source, action, status }) => ({ source, action, status })), [{ source: 'probe', action: 'search', status: 'up' }]);
+  assert.equal(serper.uptime24h, 100);
+  assert.equal(serper.uptime24hSamples, 1);
+  assert.equal(serper.runtime24h, null);
+  assert.ok(finished.services.filter(({ id }) => id !== 'serper').every(({ history }) => history.length === 0));
+  const fastRepeat = await (await post('serper', { force: true, deep: true })).json();
+  assert.equal(fastRepeat.probe.skipped, true);
+  assert.ok(fastRepeat.probe.retryAfterSec >= 1 && fastRepeat.probe.retryAfterSec <= 3);
+  assert.equal(calls, 1);
+});
+
+test('mocked provider 401 is a safe failed sample; admin business failures log once without content', async (t) => {
+  const origin = await fixtureApp(t);
+  const original = globalThis.fetch;
+  const marker = 'opaque-fixture-provider-body';
+  globalThis.fetch = (url, options) => {
+    if (String(url).startsWith(`${origin}/`)) return original(url, options);
+    assert.equal(new URL(url).hostname, 'google.serper.dev');
+    return Promise.resolve(new Response(marker, { status: 401 }));
+  };
+  t.after(() => { globalThis.fetch = original; });
+  const post = (endpoint, body) => fetch(`${origin}${endpoint}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const result = await (await post('/api/admin/monitoring/probe/serper', { force: true, deep: true })).json();
+  assert.equal(result.probe.results[0].reason, 'auth_error');
+  const service = result.services.find(({ id }) => id === 'serper');
+  assert.equal(service.uptime24h, 0);
+  assert.equal(service.uptime24hSamples, 1);
+  assert.ok(!JSON.stringify(result).includes(marker));
+  const before = new Set(getRecentMemoryLogs(100, { scope: 'admin-test' }).map(({ id }) => id));
+  const response = await post('/api/admin/test/serper', { query: 'opaque-fixture-query' });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).ok, false);
+  const added = getRecentMemoryLogs(100, { scope: 'admin-test' }).filter(({ id }) => !before.has(id));
+  assert.equal(added.length, 1);
+  assert.equal(added[0].details.status, 'failed');
+  assert.equal(added[0].details.provider, 'serper');
+  assert.ok(!JSON.stringify(added).includes('opaque-fixture'));
+});
+
+test('restored unknown/configuration records and expired samples are excluded; connectivity never counts as a call', () => {
+  const monitor = createMonitoringState();
+  const ts = new Date().toISOString();
+  monitor.importHistory({ tavily: [
+    { ts, status: 'up' }, { ts, status: 'up', source: 'probe' }, { ts, status: 'up', source: 'config-check', action: 'configuration' },
+    { ts: new Date(Date.now() - 25 * 3600_000).toISOString(), source: 'runtime', status: 'up', action: 'call' },
+    { ts, status: 'down', source: 'runtime', action: 'call' }, { ts, status: 'up', source: 'probe', action: 'initialize' }
+  ] });
+  monitor.record('tavily', { status: 'down', source: 'runtime', message: 'fixture failure' });
+  monitor.record('tavily', { status: 'up', source: 'probe', action: 'initialize' });
+  monitor.record('tavily', { status: 'warning', source: 'config-check', action: 'configuration' });
+  const check = (state) => buildMonitoringSnapshot(fakeConfig, state).services.find(({ id }) => id === 'tavily');
+  const row = check(monitor);
+  assert.equal(row.status, 'down');
+  assert.equal(row.latestCheck.source, 'config-check');
+  assert.equal(row.uptime24h, 0);
+  assert.equal(row.uptime24hSamples, 2);
+  assert.equal(row.probe24h, 100);
+  assert.equal(row.probe24hSamples, 2);
+  const restored = createMonitoringState();
+  restored.importHistory(monitor.exportHistory());
+  assert.deepEqual(check(restored).history.map(({ source }) => source), [null, null, 'config-check', 'runtime', 'runtime', 'probe', 'runtime', 'probe']);
+  assert.equal(check(restored).uptime24hSamples, 2);
+  assert.equal(check(restored).latestCheck.source, 'config-check');
+  assert.equal(check(restored).status, 'down');
+});
+
+test('quick checks do not call billed REST providers; pool status and Tavily initialize report only their measured capability', async (t) => {
+  const original = globalThis.fetch;
+  let mode = 'empty';
+  let redirectPolicy;
+  globalThis.fetch = async (url, options) => {
+    const { hostname, pathname } = new URL(url);
+    if (hostname === 'pool.test') {
+      if (pathname === '/pool/status') return mode === 'empty' ? Response.json({ total: 2, available: 0 }) : new Response('', { status: 503 });
+      assert.equal(pathname, '/health');
+      return Response.json({ status: 'healthy' });
+    }
+    assert.equal(hostname, 'gateway.test');
+    assert.equal(pathname, '/mcp');
+    assert.equal(options.headers.Authorization, 'Bearer fixture-handshake');
+    assert.equal(JSON.parse(options.body).method, 'initialize');
+    redirectPolicy = options.redirect;
+    return new Response('data: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"fixture"},"capabilities":{}}}\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
+  };
+  t.after(() => { globalThis.fetch = original; });
+  const config = { ...fakeConfig, searchEndpoint: '', searchShChatEndpoint: '', grokApiUrl: '', tavilyProvider: 'rest', perplexityApiUrl: 'https://pool.test/v1' };
+  const quick = await runMonitoringProbe({ config, force: true });
+  assert.equal(quick.probe.results.find(({ provider }) => provider === 'perplexity').reason, 'empty_pool');
+  for (const id of ['tavily', 'firecrawl', 'serper', 'exa']) {
+    const row = quick.services.find((item) => item.id === id);
+    assert.equal(row.latestCheck.source, 'config-check');
+    assert.equal(row.uptime24h, null);
+    assert.equal(row.uptime24hSamples, 0);
+  }
+  mode = 'fallback';
+  const health = await runMonitoringProbe({ config, providerId: 'perplexity', force: true });
+  assert.equal(health.probe.results[0].reason, 'pool_unverified');
+  const mcp = await runMonitoringProbe({ config: { ...config, tavilyProvider: 'mcp', tavilyMcpUrl: 'https://gateway.test/mcp', tavilyMcpToken: 'fixture-handshake' }, providerId: 'tavily', force: true });
+  assert.equal(redirectPolicy, 'error');
+  assert.equal(mcp.probe.results[0].reason, 'handshake_only');
+  assert.equal(mcp.services.find(({ id }) => id === 'tavily').uptime24h, null);
+  assert.equal(mcp.services.find(({ id }) => id === 'tavily').probe24hSamples, 1);
+});
+
+test('force bypasses legacy ten-minute cooldown and emits real batch/result lifecycle', async (t) => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (url) => {
+    assert.equal(new URL(url).hostname, 'libre.test');
+    calls++;
+    return Response.json({ results: [{ url: 'https://result.test/' }] });
+  };
+  t.after(() => { globalThis.fetch = original; });
+  const config = { searchEndpoint: 'https://libre.test/search' };
+  const monitor = createMonitoringState();
+  monitor.setLastProbeAt(Date.now() - 30_000);
+  const regular = await runMonitoringProbe({ config, monitor });
+  assert.equal(regular.probe.skipped, true);
+  assert.ok(regular.probe.retryAfterSec > 500);
+  assert.equal(calls, 0);
+  const forced = await runMonitoringProbe({ config, monitor, providerId: 'libresearch', force: true });
+  assert.equal(forced.probe.skipped, false);
+  assert.equal(forced.services[0].uptime24hSamples, 1);
+  const events = getRecentMemoryLogs(40, { scope: 'probe' }).filter((entry) => entry.details.batchId === forced.probe.batchId);
+  assert.deepEqual(events.map((entry) => entry.details.phase), ['start', 'result', 'finish']);
+  assert.equal(events[1].details.action, 'search');
+  assert.equal(events[1].details.uptime24hSamples, 1);
+  assert.equal(calls, 1);
 });
 
 test('GET /health keeps its status and reports only validated build metadata', async () => {

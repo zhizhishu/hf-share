@@ -34,6 +34,7 @@ import {
   buildMonitoringSnapshot,
   createMonitoringState,
   maskSecret,
+  MONITOR_PROVIDER_IDS,
   runMonitoringProbe
 } from './monitoring.js';
 import { defaultProviderHealth, describeProviderFailure } from './providerHealth.js';
@@ -49,7 +50,7 @@ import { SourceCache, mergeSources, newSessionId } from './sourceCache.js';
 import { SMART_STRATEGY_IDS } from './smartStrategies.js';
 import { createAuth } from './auth.js';
 import { createSiteGate } from './siteGate.js';
-import { configureLogger, getLogFilePath, logEvent, readLogEntries } from './logger.js';
+import { configureLogger, getLogFilePath, getRecentMemoryLogs, logEvent, readLogEntries, subscribeLogs } from './logger.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ADMIN_DIR = path.resolve(__dirname, '../public/admin');
@@ -290,6 +291,38 @@ const adminLogsQuerySchema = z.object({
   level: z.enum(['', 'debug', 'info', 'warn', 'error']).default(''),
   scope: z.string().trim().max(80).default('')
 });
+
+const monitoringProbeSchema = z.object({
+  force: z.boolean().default(false), deep: z.boolean().default(false), batchId: z.string().uuid().optional()
+}).strict();
+
+const adminTestProviders = Object.freeze({
+  search: 'libresearch', 'search-sh': 'search2api', 'search2api-status': 'search2api', grok: 'grok',
+  'tavily-search': 'tavily', 'tavily-fetch': 'tavily', 'fusion-fetch': 'tavily', 'firecrawl-fetch': 'firecrawl',
+  'fusion-map': 'tavily', perplexity: 'perplexity', serper: 'serper', exa: 'exa', 'fusion-models': 'grok'
+});
+
+function trackAdminTest(action, res) {
+  const start = Date.now();
+  let passed = false;
+  const json = res.json;
+  res.json = function (payload) {
+    passed = payload?.ok === true && (action !== 'search2api-status' || (payload.upstream?.ok === true && payload.runtime?.models?.ok === true));
+    return json.call(this, payload);
+  };
+  let logged = false;
+  const finish = (completed) => {
+    if (logged) return;
+    logged = true;
+    const ok = completed && res.statusCode < 400 && passed;
+    logEvent(ok ? 'info' : 'warn', 'admin-test', ok ? '管理员测试完成' : '管理员测试未通过', {
+      provider: adminTestProviders[action], action, status: ok ? 'ok' : 'failed', httpStatus: res.statusCode,
+      reason: ok ? 'passed' : res.statusCode === 400 ? 'invalid_input' : 'operation_failed', responseTimeMs: Date.now() - start
+    });
+  };
+  res.once('finish', () => finish(true));
+  res.once('close', () => finish(false));
+}
 
 const hfSecretUpdateSchema = z.object({
   hfToken: z.string().trim().optional(),
@@ -2223,7 +2256,7 @@ export function createApp(userConfig = {}) {
   const _autoProbeEnabled = String(process.env.FUSIONSEARCH_AUTO_PROBE_ENABLED ?? '').toLowerCase() !== 'false';
   const _autoProbeTimer = _autoProbeEnabled
     ? setInterval(() => {
-        runMonitoringProbe({ config, monitor: monitoring, force: true })
+        runMonitoringProbe({ config, monitor: monitoring, force: true, deep: false })
           .then(() => {
             if (supabaseEnabled()) {
               backupMonitorHistory(monitoring.exportHistory()).catch((err) =>
@@ -2408,12 +2441,19 @@ export function createApp(userConfig = {}) {
     });
   }
 
+  const logStreams = new Set();
+  const cookieValue = (req, name) => String(req.headers.cookie || '').split(';').map((item) => item.trim()).findLast((item) => item.startsWith(`${name}=`));
+  const stopLogStreams = (req, name) => {
+    const value = req && cookieValue(req, name);
+    for (const stream of logStreams) if (!req || value && cookieValue(stream.req, name) === value) stream.stop('auth');
+  };
   app.use(siteGate.middleware);
   app.use('/gate', express.static(siteGate.gateDir));
   app.post('/api/gate/login', asyncHandler(async (req, res) => {
     siteGate.login(req, res);
   }));
   app.post('/api/gate/logout', (req, res) => {
+    stopLogStreams(req, 'cloudspace_session');
     siteGate.logout(req, res);
   });
 
@@ -2443,6 +2483,7 @@ export function createApp(userConfig = {}) {
   }));
 
   app.post('/api/admin/logout', (req, res) => {
+    stopLogStreams(req, 'fusionsearch_admin');
     auth.logout(req, res);
   });
 
@@ -2475,6 +2516,7 @@ export function createApp(userConfig = {}) {
       config.mcpAuthToken = next.newMcpAuthToken;
     }
     const adminRequiresLogin = Boolean(adminTokenChanged || next.rotateSessionSecret);
+    if (adminRequiresLogin) stopLogStreams();
 
     auth.update({
       adminAuthEnabled: config.adminAuthEnabled,
@@ -2597,6 +2639,60 @@ export function createApp(userConfig = {}) {
     });
   });
 
+  app.get('/api/admin/logs/stream', auth.requireAdmin, (req, res, next) => {
+    const parsed = adminLogsQuerySchema.safeParse(req.query);
+    if (!parsed.success) return next(parsed.error);
+    if (logStreams.size >= 20) return res.status(503).json({ error: { code: 'LOG_STREAM_LIMIT', message: '实时日志连接已满' } });
+    const { level, scope } = parsed.data;
+    const keyword = scope.toLowerCase();
+    let closed = false;
+    let waiting = false;
+    let unsubscribe;
+    let heartbeat;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      unsubscribe?.();
+      logStreams.delete(stream);
+      res.off('drain', drained);
+    };
+    const drained = () => { waiting = false; };
+    const stream = { req, stop(reason) {
+      if (closed) return;
+      cleanup();
+      if (reason === 'auth' && !waiting && !res.destroyed) res.end('event: auth\ndata: {}\n\n');
+      else res.destroy();
+    } };
+    const authorized = () => {
+      try {
+        let gateAllowed = false;
+        siteGate.middleware(req, { setHeader() {}, status() { return this; }, json() {}, type() { return this; }, send() {} }, () => { gateAllowed = true; });
+        return gateAllowed && auth.sessionInfo(req).adminAuthenticated;
+      } catch { return false; }
+    };
+    const send = (frame) => {
+      if (closed) return;
+      if (!authorized()) return stream.stop('auth');
+      if (waiting || res.destroyed || res.writableLength + Buffer.byteLength(frame) > 65_536) return stream.stop('slow');
+      try { waiting = !res.write(frame); } catch { stream.stop('write'); }
+    };
+    const frame = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    logStreams.add(stream);
+    res.once('close', cleanup);
+    res.once('finish', cleanup);
+    res.once('error', cleanup);
+    res.on('drain', drained);
+    res.set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no' });
+    res.flushHeaders();
+    unsubscribe = subscribeLogs((entry) => {
+      if ((!level || entry.level === level) && (!keyword || entry.scope.includes(keyword))) send(frame('log', entry));
+    });
+    heartbeat = setInterval(() => send(': heartbeat\n\n'), 25_000);
+    heartbeat.unref?.();
+    send(frame('init', getRecentMemoryLogs(40, { level, scope })));
+  });
+
   app.get('/api/admin/logs', auth.requireAdmin, asyncHandler(async (req, res) => {
     const input = await adminLogsQuerySchema.parseAsync(req.query ?? {});
     const entries = await readLogEntries(input);
@@ -2685,6 +2781,7 @@ export function createApp(userConfig = {}) {
       config.sessionSecret = createSecret();
     }
     const adminRequiresLogin = Boolean(adminChanged || next.rotateSessionSecret);
+    if (adminRequiresLogin) stopLogStreams();
 
     auth.update({
       adminAuthEnabled: config.adminAuthEnabled,
@@ -2810,10 +2907,13 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     res.json(buildMonitoringSnapshot(config, monitoring));
   });
 
-  app.post('/api/admin/monitoring/probe', auth.requireAdmin, asyncHandler(async (req, res) => {
-    const force = Boolean(req.body?.force);
-    const snapshot = await runMonitoringProbe({ config, monitor: monitoring, force });
-    res.json(snapshot);
+  app.post(['/api/admin/monitoring/probe', '/api/admin/monitoring/probe/:id'], auth.requireAdmin, asyncHandler(async (req, res) => {
+    const providerId = req.params.id ?? null;
+    if (providerId !== null && !MONITOR_PROVIDER_IDS.includes(providerId)) {
+      return res.status(400).json({ error: { code: 'UNKNOWN_PROVIDER', message: '不支持的检测渠道' } });
+    }
+    const input = await monitoringProbeSchema.parseAsync(req.body ?? {});
+    res.json(await runMonitoringProbe({ config, monitor: monitoring, providerId, ...input }));
   }));
 
   // 统一渠道管理视图（admin-only）：8 渠道的画像 + 状态 + 冷却 + 配置地址/模型 + 脱敏密钥，
@@ -3093,6 +3193,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     }
 
     if (runtimeAuthUpdated) {
+      if (adminRequiresLogin) stopLogStreams();
       auth.update({
         adminAuthEnabled: config.adminAuthEnabled,
         adminToken: config.adminToken,
@@ -3125,6 +3226,13 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
       note: 'Hugging Face restarts or rebuilds may be needed before changed secrets are visible to the running container.'
     });
   }));
+
+  app.use('/api/admin/test', (req, res, next) => {
+    const action = req.path.replace(/^\/|\/$/gu, '').toLowerCase();
+    if (req.method !== 'POST' || !Object.hasOwn(adminTestProviders, action)) return next();
+    trackAdminTest(action, res);
+    next();
+  });
 
   app.post('/api/admin/test/search', auth.requireAdmin, asyncHandler(async (req, res) => {
     const input = await adminSearchTestSchema.parseAsync(req.body ?? {});
@@ -3614,6 +3722,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
   }));
 
   app.get('/api/admin/fusion/models', auth.requireAdmin, asyncHandler(async (_req, res) => {
+    trackAdminTest('fusion-models', res);
     try {
       const models = await fetchAvailableModels({ config, timeoutMs: ADMIN_TEST_TIMEOUT_MS });
       res.json({ ok: true, models });

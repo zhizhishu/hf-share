@@ -80,6 +80,9 @@ let activeWrite = false;
 let modelOptions = ['grok-4.7', 'grok-4.6'];
 let toastTimer;
 let nextCredentialEditor = 0;
+let activeProbe = null;
+let liveLogs = null;
+const maxLogRows = 500;
 
 function notify(message, kind = '') {
   const host = byId('toastHost');
@@ -175,7 +178,8 @@ function checkRevealDeadline() {
 }
 
 document.addEventListener('visibilitychange', checkRevealDeadline);
-window.addEventListener('pagehide', () => { ++routeVersion; clearTransient(); });
+window.addEventListener('pagehide', () => { ++routeVersion; stopLiveLogs(); clearTransient(); });
+window.addEventListener('pageshow', () => { if (allowed) ensureLiveLogs(); });
 
 function createKeyView(id, { edit = false, revealable = false, label = keyMeta[id]?.[0] || id } = {}) {
   const card = make('article', '', 'key-status-card');
@@ -658,12 +662,15 @@ function renderGrok() {
 
 const statusLabels = { up: '正常', warning: '待确认', down: '异常', paused: '未启用', cooldown: '暂停重试', configured: '配置已检查，尚未实测', unknown: '还未检查' };
 const reasonLabels = { auth_error: '凭据验证失败', config_error: '设置不完整', rate_limited: '调用频率受限', timeout: '请求超时', network_error: '连接失败', provider_error: '服务返回错误', parse_error: '返回内容无法读取' };
+const probeActions = { configuration: '核对配置', search: '搜索实测', models: '模型目录', initialize: '握手', scrape: '正文抓取', pool: '账号池', health: '服务健康', call: '实际调用' };
+const connectivityChecks = ['models', 'initialize', 'pool', 'health'];
+const probeAction = (action) => Object.hasOwn(probeActions, action) ? probeActions[action] : '状态记录';
 function displayState(id, item) {
   if (!item) return 'unknown';
   if (item.configured === false) return 'paused';
   if (item.inCooldown === true || item.cooldown?.inCooldown === true) return 'cooldown';
   if (item.status === 'paused') return 'paused';
-  if (providers[id]?.billed && item.source === 'probe' && item.status === 'up') return 'configured';
+  if (item.source === 'config-check') return 'configured';
   if (!item.checkedAt) return 'unknown';
   return Object.hasOwn(statusLabels, item.status) ? item.status : 'unknown';
 }
@@ -674,8 +681,7 @@ function checkedLine(id, item) {
   }
   const date = new Date(item.checkedAt);
   if (!Number.isFinite(date.getTime())) return '检查时间未知';
-  const configuredProbe = providers[id]?.billed && item.source === 'probe';
-  return [date.toLocaleString('zh-CN'), !configuredProbe && Number.isFinite(item.responseTimeMs) ? `${item.responseTimeMs} ms` : '', item.source === 'probe' ? (configuredProbe ? '配置检查' : '体检') : '调用记录'].filter(Boolean).join(' · ');
+  return [date.toLocaleString('zh-CN'), Number.isFinite(item.responseTimeMs) ? `${item.responseTimeMs} ms` : '', item.source ? probeAction(item.action) : '来源未知'].filter(Boolean).join(' · ');
 }
 
 function cooldownText(item) {
@@ -756,7 +762,7 @@ async function loadProviderStatus(current) {
   renderProviderStatus();
 }
 
-function renderMonitoring(snapshot) {
+function renderMonitoring(snapshot, only = null) {
   const observed = new Map(snapshot.services.filter((row) => ids.includes(row.id)).map((row) => [row.id, row]));
   const rows = ids.map((id) => observed.get(id) || { id });
   const known = [...observed.values()];
@@ -783,7 +789,7 @@ function renderMonitoring(snapshot) {
     });
     return bar;
   }));
-  byId('monitoringServices').replaceChildren(...rows.map((row) => {
+  const cards = rows.filter((row) => !only || only.has(row.id)).map((row) => {
     const state = displayState(row.id, row);
     const card = make('article', '', 'uptimer-card');
     card.id = `monitor-card-${row.id}`;
@@ -795,65 +801,319 @@ function renderMonitoring(snapshot) {
     const meta = make('div', '', 'uptimer-meta-group');
     const go = button('去配置', 'uptimer-quick-btn');
     go.addEventListener('click', () => navigate(`channels:${row.id}`));
-    const detail = make('p', state === 'cooldown' ? cooldownText(row) : checkedLine(row.id, row), 'uptimer-msg');
+    const last = row.latestCheck;
+    const summary = [last ? probeAction(last.action) : '', safeText(last?.message || row.message, 160), Number.isFinite(last?.responseTimeMs) ? `${last.responseTimeMs} ms` : '', last?.ts ? new Date(last.ts).toLocaleTimeString('zh-CN') : ''].filter(Boolean).join(' · ');
+    const diagnostic = state === 'down' && last?.status !== 'down' ? safeText(row.message, 160) : state === 'cooldown' ? cooldownText(row) : '';
+    const detail = make('p', [diagnostic, summary].filter(Boolean).join('；') || checkedLine(row.id, row), 'uptimer-msg');
+    detail.dataset.probeStatus = last?.status || '';
     const reset = resetControl(row.id, row, detail);
-    meta.append(go);
+    const probe = button(providers[row.id].billed ? '测一下（可能扣费）' : '测一下', 'uptimer-probe-btn');
+    probe.setAttribute('aria-label', `${probe.textContent} ${providers[row.id].name}`);
+    probe.addEventListener('click', () => void runProbe(true, row.id));
+    meta.append(go, probe);
     if (reset) meta.append(reset);
     const grid = make('div', '', 'history-grid');
     const history = (Array.isArray(row.history) ? row.history : []).slice(-48);
     grid.setAttribute('role', 'img');
     grid.setAttribute('aria-label', `最近 48 个刻度，${history.length} 条记录`);
-    // The aggregate cannot be presented as a measured rate when probes and calls share the history.
-    const outcomes = history.filter((point) => point.status !== 'paused');
-    const verifiedRate = Number.isFinite(row.uptime24h) && outcomes.length > 0
-      && outcomes.every((point) => point.source && point.source !== 'probe');
-    const rate = make('small', verifiedRate ? `${row.uptime24h.toFixed(1)}%` : '未知', 'uptimer-rate');
-    rate.title = verifiedRate ? '服务端记录可用率' : '暂无可确认的实测可用率';
+    const rate = make('div', '', 'uptimer-rate');
+    const statRows = [['能力实测', row.uptime24h, row.uptime24hSamples], ['真实调用', row.runtime24h, row.runtime24hSamples], ['端点探测', row.probe24h, row.probe24hSamples]].filter(([, value, samples]) => samples > 0 && Number.isFinite(value));
+    for (const [label, value, samples] of statRows) rate.append(make('small', `${label} ${value.toFixed(1)}% · ${samples} 样本`));
+    if (!statRows.length) rate.append(make('small', '暂无实测样本'));
+    rate.title = '最近 24 小时内保留的样本；端点探测不代表搜索或对话能力';
     for (const point of [...Array(48 - history.length).fill(null), ...history]) {
-      // Legacy history omits source: an up point for a billed channel might only be a config probe.
-      const unverified = point?.status === 'up' && providers[row.id].billed && !point.source;
-      const type = point ? (providers[row.id].billed && point.source === 'probe' && point.status === 'up' ? 'configured' : unverified ? 'warning' : point.status) : 'empty';
-      const cell = make('span', '', `history-cell ${['up', 'down', 'paused', 'empty'].includes(type) ? type : 'warning'}`);
-      const date = point ? new Date(point.ts || point.checkedAt) : null;
-      cell.title = point ? `${date && Number.isFinite(date.getTime()) ? date.toLocaleString('zh-CN') : '时间未知'} · ${unverified ? '状态已记录，未区分配置检查与实测' : statusLabels[type] || '待确认'}` : '暂无记录';
+      const trusted = point?.source === 'runtime' || (point?.source === 'probe' && (['search', 'scrape'].includes(point.action) || connectivityChecks.includes(point.action)));
+      const type = !point ? 'empty' : point.source === 'config-check' ? 'configured' : trusted ? point.status : 'unknown';
+      const cell = make('span', '', `history-cell ${['up', 'down', 'paused', 'empty', 'warning', 'configured'].includes(type) ? type : 'unknown'}`);
+      const date = point ? new Date(point.ts) : null;
+      cell.title = point ? `${date && Number.isFinite(date.getTime()) ? date.toLocaleString('zh-CN') : '时间未知'} · ${type === 'unknown' ? '记录来源未知' : `${probeAction(point.action)} · ${statusLabels[type] || '待确认'}`}` : '暂无记录';
       grid.append(cell);
     }
     card.append(title, make('small', providerRole(row.id, providerStatus.get(row.id)), 'uptimer-role'), grid, rate, detail, meta);
     return card;
-  }));
+  });
+  if (only) for (const card of cards) byId(card.id)?.replaceWith(card);
+  else byId('monitoringServices').replaceChildren(...cards);
+  setProbeBusy();
 }
 
-async function loadMonitoring(current, probe = false) {
-  text('monitoringHint', probe ? '体检中…' : '读取中…');
-  const read = ++statusRead;
-  const snapshot = await request(`/api/admin/monitoring${probe ? '/probe' : ''}`, probe ? { method: 'POST', body: {} } : {});
-  if (!current() || read !== statusRead) return;
+function applyMonitoring(snapshot, only = null) {
   if (snapshot.ok !== true || !Array.isArray(snapshot.services)) throw new Error('未确认状态');
   for (const row of snapshot.services) {
-    if (ids.includes(row.id)) providerStatus.set(row.id, { ...providerStatus.get(row.id), ...row });
+    if (ids.includes(row.id) && (!only || only.has(row.id))) providerStatus.set(row.id, { ...providerStatus.get(row.id), ...row });
   }
   renderProviderStatus();
-  renderMonitoring(snapshot);
+  renderMonitoring({ ...snapshot, services: ids.map((id) => providerStatus.get(id)).filter(Boolean) }, only);
 }
 
-async function loadLogs(current) {
-  const target = byId('logViewer');
-  target.textContent = '读取中…';
-  const params = new URLSearchParams({ limit: byId('logLimit').value || '120' });
-  if (byId('logLevel').value) params.set('level', byId('logLevel').value);
-  if (byId('logScope').value.trim()) params.set('scope', byId('logScope').value.trim());
-  const reply = await request(`/api/admin/logs?${params}`);
-  if (!current()) return;
-  if (reply.ok !== true) throw new Error('日志未读取');
-  text('logFilePath', reply.logFilePath || '未知');
-  text('logCount', String(reply.count ?? 0));
-  target.replaceChildren(...(reply.entries || []).map((entry) => {
-    const row = make('article', '', 'log-entry');
-    const header = make('div', '', 'log-entry-head');
-    header.append(make('span', entry.level || '未知'), make('strong', safeText(entry.scope || '应用', 80)), make('time', safeText(entry.ts, 80)));
-    row.append(header, make('p', safeText(entry.message, 240) || '无摘要'));
-    return row;
+async function loadMonitoring(current) {
+  if (!activeProbe) text('monitoringHint', '读取中…');
+  const read = ++statusRead;
+  const snapshot = await request('/api/admin/monitoring');
+  if (current() && read === statusRead && !activeProbe) applyMonitoring(snapshot);
+}
+
+function setProbeBusy() {
+  const busy = Boolean(activeProbe);
+  byId('monitoringServices').setAttribute('aria-busy', String(busy));
+  for (const node of [byId('probeMonitoring'), byId('deepProbeMonitoring'), ...$$('.uptimer-probe-btn')]) {
+    node.disabled = busy;
+    node.classList.toggle('is-loading', busy && (activeProbe.buttonId === node.id || (activeProbe.id && node.closest('.uptimer-card')?.id === `monitor-card-${activeProbe.id}`)));
+  }
+  for (const id of ids) {
+    const card = byId(`monitor-card-${id}`);
+    const probing = busy && activeProbe.targets.has(id) && !activeProbe.completed.has(id);
+    card?.classList.toggle('is-probing', probing);
+    card?.setAttribute('aria-busy', String(probing));
+  }
+}
+
+function flashProbe(id, status, measured) {
+  if (!measured) return;
+  const card = byId(`monitor-card-${id}`);
+  if (!card) return;
+  card.classList.add(status === 'down' ? 'flash-down' : status === 'up' ? 'flash-up' : 'flash-probe');
+  $('.history-cell:last-child', card)?.classList.add('is-fresh');
+}
+
+function newProbeBatchId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+async function runProbe(deep, id = null) {
+  if (!allowed || route !== 'status:monitoring' || activeProbe) return;
+  if (deep && !window.confirm(id
+    ? `${providers[id].name} 将发起检测。${providers[id].billed ? '此操作可能消耗调用额度。' : '将按此渠道支持的方式探测。'}是否继续？`
+    : '将检测全部渠道；Tavily REST、Firecrawl、Serper、Exa 可能消耗额度。是否继续？')) return;
+  const current = context();
+  const targets = new Set(id ? [id] : ids);
+  const batchId = newProbeBatchId();
+  const run = { id, batchId, targets, completed: new Set(), buttonId: id ? null : deep ? 'deepProbeMonitoring' : 'probeMonitoring' };
+  activeProbe = run;
+  ++statusRead;
+  setProbeBusy();
+  text('monitoringHint', `${id ? providers[id].name : '检测批次'}运行中…`);
+  try {
+    const snapshot = await request(`/api/admin/monitoring/probe${id ? `/${id}` : ''}`, { method: 'POST', body: { force: true, deep, ...(batchId ? { batchId } : {}) } });
+    if (!current() || activeProbe !== run) return;
+    if (snapshot.probe?.skipped) {
+      const seconds = snapshot.probe.retryAfterSec;
+      const message = `${safeText(snapshot.probe.reason, 80) || '本次未运行'}${Number.isFinite(seconds) ? `，约 ${seconds} 秒后可重试` : ''}`;
+      text('monitoringHint', message);
+      notify(message);
+      return;
+    }
+    if (!Array.isArray(snapshot.probe?.results)) throw new Error('检测结果未确认');
+    const pending = new Set(snapshot.probe.results.filter((row) => targets.has(row.provider) && !run.completed.has(row.provider)).map((row) => row.provider));
+    if (!byId('monitoringServices').children.length) applyMonitoring(snapshot);
+    else if (pending.size) applyMonitoring(snapshot, pending);
+    for (const row of snapshot.probe.results) if (pending.has(row.provider)) flashProbe(row.provider, row.status, row.source === 'probe');
+    const counts = snapshot.probe.results;
+    const message = `检测完成：${counts.length} 项，${counts.filter((row) => row.status === 'down').length} 项异常，${counts.filter((row) => row.source === 'config-check').length} 项仅核对配置或未启用`;
+    text('monitoringHint', message);
+    notify(message);
+  } catch {
+    if (current()) { text('monitoringHint', '未确认本次检测结果，可刷新查看已记录结果。'); notify('未确认检测结果。'); }
+  } finally {
+    if (activeProbe === run) { activeProbe = null; setProbeBusy(); }
+  }
+}
+
+function applyProbeLog(entry) {
+  if (route !== 'status:monitoring') return;
+  const d = entry.details || {};
+  const probe = entry.scope === 'probe' && d.phase === 'result';
+  const runtime = entry.scope === 'monitoring' && d.source === 'runtime';
+  if ((!probe && !runtime) || !ids.includes(d.provider)) return;
+  const run = probe ? activeProbe : null;
+  if (run && (d.batchId !== run.batchId || !run.targets.has(d.provider) || run.completed.has(d.provider))) return;
+  if (!byId(`monitor-card-${d.provider}`) || !d.checkedAt || !['config-check', 'probe', 'runtime'].includes(d.source)) return;
+  const previous = providerStatus.get(d.provider) || { id: d.provider };
+  const history = previous.history || [];
+  const point = { ts: d.checkedAt, status: d.status, source: d.source, action: d.action, responseTimeMs: d.responseTimeMs, reason: d.reason };
+  const duplicate = (previous.latestCheck?.ts === point.ts && previous.latestCheck?.source === point.source && previous.latestCheck?.action === point.action)
+    || history.some((p) => p.ts === point.ts && p.source === point.source && p.action === point.action);
+  if (previous.latestCheck?.ts > point.ts || (!run && duplicate)) return;
+  const weakerCheck = d.source === 'config-check' || (connectivityChecks.includes(d.action) && (!connectivityChecks.includes(previous.action) || (previous.action === 'pool' && d.action === 'health')));
+  const knownFailure = previous.status === 'down' && d.status !== 'down' && weakerCheck;
+  const message = safeText(entry.message, 160) || '已收到检测结果';
+  const row = { ...previous, configured: d.status !== 'paused',
+    ...(knownFailure ? {} : { status: d.status, checkedAt: d.checkedAt, source: d.source, action: d.action, message, responseTimeMs: d.responseTimeMs }),
+    latestCheck: { ...point, message }, history: (duplicate || point.source === 'config-check' ? history : [...history, point]).slice(-48) };
+  for (const key of ['uptime24h', 'uptime24hSamples', 'runtime24h', 'runtime24hSamples', 'probe24h', 'probe24hSamples']) row[key] = d[key];
+  run?.completed.add(d.provider);
+  providerStatus.set(d.provider, row);
+  renderMonitoring({ services: [...providerStatus.values()] }, new Set([d.provider]));
+  if (!duplicate) flashProbe(d.provider, d.status, d.source === 'probe' || runtime);
+  text('monitoringHint', `${run ? '运行中' : runtime ? '新调用记录' : '新检测记录'} · ${providers[d.provider].name}：${probeAction(d.action)}，${message}`);
+}
+
+function stopLiveLogs() {
+  const stream = liveLogs;
+  liveLogs = null;
+  if (!stream) return;
+  stream.source?.close();
+  clearTimeout(stream.filterTimer);
+  stream.viewer.replaceChildren();
+  stream.state.textContent = '离线';
+  stream.state.classList.remove('is-live');
+  stream.pause.setAttribute('aria-pressed', 'false');
+  stream.pause.textContent = '暂停';
+}
+
+function setLogState(stream, message, connected = false) {
+  stream.state.textContent = message;
+  stream.state.classList.toggle('is-live', connected);
+}
+
+function makeLogRow(entry, fresh) {
+  const row = make('article', '', fresh ? 'log-entry is-new' : 'log-entry');
+  const header = make('div', '', 'log-entry-head');
+  header.append(make('span', entry.level || '未知'), make('strong', safeText(entry.scope || '应用', 80)), make('time', safeText(entry.ts, 80)));
+  const d = entry.details || {};
+  const details = [Object.hasOwn(providers, d.provider) ? providers[d.provider].name : d.provider === 'all' ? '全源' : '',
+    Object.hasOwn(probeActions, d.action) ? probeAction(d.action) : safeText(d.action, 40), Number.isFinite(d.responseTimeMs) ? `${d.responseTimeMs} ms` : ''].filter(Boolean).join(' · ');
+  row.append(header, make('p', safeText(entry.message, 240) || '无摘要'));
+  if (details) row.append(make('small', details));
+  return row;
+}
+
+function addLogRows(stream, entries, fresh = false) {
+  for (const entry of entries) {
+    if (typeof entry?.id !== 'string' || stream.seen.has(entry.id) || (stream.level.value && entry.level !== stream.level.value)
+      || (stream.scope.value.trim() && !entry.scope.includes(stream.scope.value.trim().toLowerCase()))) continue;
+    stream.seen.add(entry.id);
+    if (stream.seen.size > 600) stream.seen.delete(stream.seen.values().next().value);
+    if (stream.clearedAt && entry.ts <= stream.clearedAt && !fresh) continue;
+    stream.viewer.prepend(makeLogRow(entry, fresh));
+  }
+  const cap = stream.kind === 'logs' ? Math.min(maxLogRows, Math.max(1, Number.parseInt(byId('logLimit').value, 10) || 120)) : 120;
+  while (stream.viewer.children.length > cap) stream.viewer.lastElementChild.remove();
+  if (stream.kind === 'logs') text('logCount', String(stream.viewer.children.length));
+}
+
+function logParams(stream, snapshot = false) {
+  const params = new URLSearchParams();
+  if (stream.level.value) params.set('level', stream.level.value);
+  if (stream.scope.value.trim()) params.set('scope', stream.scope.value.trim().slice(0, 80));
+  if (snapshot) params.set('limit', stream.kind === 'logs' ? byId('logLimit').value || '120' : '40');
+  return params;
+}
+
+async function loadLogs(current, stream = liveLogs) {
+  if (!stream || stream.paused) return;
+  const revision = stream.revision;
+  const reply = await request(`/api/admin/logs?${logParams(stream, true)}`);
+  if (!current() || stream !== liveLogs || revision !== stream.revision || stream.paused) return;
+  if (reply.ok !== true || !Array.isArray(reply.entries)) throw new Error('日志未读取');
+  if (stream.kind === 'logs') text('logFilePath', reply.logFilePath || '未知');
+  addLogRows(stream, [...reply.entries].reverse());
+}
+
+function connectLogs(stream) {
+  stream.source?.close();
+  stream.source = null;
+  ++stream.revision;
+  const current = context();
+  if (stream.paused && stream.kind !== 'monitoring') { setLogState(stream, '已暂停'); return; }
+  let fallbackLoaded = false;
+  const snapshot = () => {
+    if (fallbackLoaded) return;
+    fallbackLoaded = true;
+    void loadLogs(current, stream).catch(() => { if (stream === liveLogs && !stream.paused && !stream.state.classList.contains('is-live')) setLogState(stream, '实时日志断开，快照未读取'); });
+  };
+  if (typeof EventSource !== 'function') { setLogState(stream, '实时不可用 · 快照'); snapshot(); return; }
+  setLogState(stream, '正在连接');
+  let source;
+  try { source = new EventSource(stream.kind === 'monitoring' ? '/api/admin/logs/stream' : `/api/admin/logs/stream?${logParams(stream)}`); }
+  catch { setLogState(stream, '实时不可用 · 快照'); snapshot(); return; }
+  stream.source = source;
+  const active = () => current() && liveLogs === stream && stream.source === source;
+  let opened = false;
+  let initialized = false;
+  const receive = (handler) => (event) => {
+    if (!active()) return;
+    try { handler(JSON.parse(event.data)); } catch { /* malformed events must not mark the stream live */ }
+  };
+  source.addEventListener('open', () => { if (active()) { opened = true; initialized = false; setLogState(stream, '正在读取初始记录'); } });
+  source.addEventListener('init', receive((rows) => {
+    if (!opened || !Array.isArray(rows)) return;
+    initialized = true;
+    fallbackLoaded = false;
+    if (!stream.paused) addLogRows(stream, rows);
+    if (stream.kind === 'monitoring' && activeProbe) rows.forEach(applyProbeLog);
+    setLogState(stream, stream.paused ? '已暂停日志视图' : 'LIVE', !stream.paused);
   }));
+  source.addEventListener('log', receive((entry) => {
+    if (!initialized) return;
+    if (!stream.paused) addLogRows(stream, [entry], true);
+    if (stream.kind === 'monitoring') applyProbeLog(entry);
+  }));
+  source.addEventListener('auth', () => {
+    if (!active()) return;
+    lockSession('实时日志会话已失效，请重新登录。');
+  });
+  source.addEventListener('error', () => {
+    if (!active()) return;
+    opened = false;
+    initialized = false;
+    if (stream.paused) { setLogState(stream, '已暂停日志视图'); return; }
+    setLogState(stream, source.readyState === EventSource.CLOSED ? '实时日志断开 · 快照' : '连接中断 · 正在重连');
+    snapshot();
+  });
+}
+
+function ensureLiveLogs() {
+  if (!allowed || liveLogs || !['status:monitoring', 'status:logs'].includes(route)) return;
+  const kind = route.split(':')[1];
+  const panel = kind === 'monitoring' ? byId('liveLogPanel') : panelMap.get(route);
+  liveLogs = { kind, panel, viewer: byId(kind === 'monitoring' ? 'monitorLogViewer' : 'logViewer'), state: $('[data-log-state]', panel),
+    level: kind === 'monitoring' ? $('[data-log-level]', panel) : byId('logLevel'), scope: kind === 'monitoring' ? $('[data-log-scope]', panel) : byId('logScope'),
+    pause: $('[data-log-pause]', panel), paused: false, source: null, seen: new Set(), revision: 0 };
+  connectLogs(liveLogs);
+}
+
+function bindLogControls() {
+  for (const panel of [byId('liveLogPanel'), panelMap.get('status:logs')]) {
+    const pause = $('[data-log-pause]', panel);
+    pause.addEventListener('click', () => {
+      const stream = liveLogs;
+      if (!stream || stream.panel !== panel) return;
+      stream.paused = !stream.paused;
+      pause.setAttribute('aria-pressed', String(stream.paused));
+      pause.textContent = stream.paused ? '恢复实时' : '暂停';
+      if (stream.paused && stream.kind === 'monitoring') { ++stream.revision; setLogState(stream, '已暂停日志视图'); }
+      else connectLogs(stream);
+    });
+    $('[data-log-clear]', panel).addEventListener('click', () => {
+      const stream = liveLogs;
+      if (!stream || stream.panel !== panel) return;
+      ++stream.revision;
+      stream.clearedAt = new Date().toISOString();
+      stream.viewer.replaceChildren();
+      if (stream.kind === 'logs') text('logCount', '0');
+    });
+    const refilter = () => {
+      const stream = liveLogs;
+      if (!stream || stream.panel !== panel) return;
+      clearTimeout(stream.filterTimer);
+      stream.filterTimer = setTimeout(() => {
+        if (stream !== liveLogs) return;
+        stream.viewer.replaceChildren();
+        stream.seen.clear();
+        stream.clearedAt = null;
+        if (stream.kind === 'logs') text('logCount', '0');
+        connectLogs(stream);
+      }, 250);
+    };
+    ($('[data-log-level]', panel) || byId('logLevel')).addEventListener('change', refilter);
+    ($('[data-log-scope]', panel) || byId('logScope')).addEventListener('input', refilter);
+  }
 }
 
 function safeText(value, limit = 600) {
@@ -1030,6 +1290,7 @@ function showRoute(hash, focus = true) {
   const [next, target] = normalizeRoute(hash);
   if (next !== route) {
     ++routeVersion;
+    stopLiveLogs();
     clearTransient();
     route = next;
   }
@@ -1082,8 +1343,9 @@ function navigate(next) {
 }
 
 async function hydrate(current) {
+  ensureLiveLogs();
   if (route === 'status:monitoring') await loadMonitoring(current);
-  else if (route === 'status:logs') await loadLogs(current);
+  else if (route === 'status:logs' && !liveLogs) await loadLogs(current);
   else if (route === 'channels:perplexity') await loadPerplexity(current);
   else if (route === 'channels:keys') {
     const reply = await request('/api/admin/keys/status');
@@ -1266,6 +1528,9 @@ function prepareLayout() {
 }
 
 function lockSession(message = '请登录后继续。') {
+  stopLiveLogs();
+  activeProbe = null;
+  setProbeBusy();
   ++sessionVersion;
   ++routeVersion;
   allowed = false;
@@ -1316,6 +1581,7 @@ function refreshFailed(current) {
 }
 
 prepareLayout();
+bindLogControls();
 showRoute(window.location.hash, false);
 byId('grokModel').addEventListener('input', renderGrok);
 $$('input[name="tavilyProviderChoice"]').forEach((node) => node.addEventListener('change', () => {
@@ -1346,8 +1612,14 @@ action(byId('refreshConfig'), byId('runtimeStatus'), async (current) => {
   catch { refreshFailed(current); }
 });
 action(byId('refreshMonitoring'), byId('monitoringHint'), (current) => loadMonitoring(current));
-action(byId('probeMonitoring'), byId('monitoringHint'), (current) => loadMonitoring(current, true));
-action(byId('loadLogs'), byId('logViewer'), loadLogs);
+byId('probeMonitoring').addEventListener('click', () => void runProbe(false));
+byId('deepProbeMonitoring').addEventListener('click', () => void runProbe(true));
+action(byId('loadLogs'), byId('logViewer'), async (current) => {
+  const stream = liveLogs;
+  if (!stream || stream.paused) return;
+  if (typeof EventSource === 'function' && (!stream.source || stream.source.readyState === EventSource.CLOSED)) connectLogs(stream);
+  await loadLogs(current, stream);
+});
 action(byId('copyMcpUrl'), byId('runtimeStatus'), async (current) => {
   await navigator.clipboard.writeText(byId('clientMcpUrl').textContent);
   if (current()) notify('已复制接入地址。', 'ok');

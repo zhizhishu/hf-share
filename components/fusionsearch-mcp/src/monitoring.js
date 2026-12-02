@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { executeSearch } from './searchClient.js';
-import { fetchAvailableModels, getFusionPublicConfig, resolveFusionConfig, executeTavilySearchOnly, executeFirecrawlFetch } from './fusionClients.js';
-import { getSerperPublicConfig } from './serperClient.js';
-import { getExaPublicConfig } from './exaClient.js';
+import { getFusionPublicConfig, resolveFusionConfig, executeTavilySearchOnly, executeFirecrawlFetch } from './fusionClients.js';
+import { executeSerperSearch, getSerperPublicConfig } from './serperClient.js';
+import { executeExaSearch, getExaPublicConfig } from './exaClient.js';
 import { logEvent } from './logger.js';
 import { defaultProviderHealth, computeProviderFingerprint, describeProviderFailure, sanitizeErrorMessage } from './providerHealth.js';
 import { getProviderProfile } from './providerProfiles.js';
@@ -16,7 +17,25 @@ const MONITORED_SERVICES = [
   { id: 'serper', name: 'Serper', type: 'Google 搜索' },
   { id: 'exa', name: 'Exa', type: '语义检索' }
 ];
+export const MONITOR_PROVIDER_IDS = Object.freeze(MONITORED_SERVICES.map(({ id }) => id));
 const PROBE_COOLDOWN_MS = 10 * 60 * 1000;
+const PROBE_DEBOUNCE_MS = 3_000;
+const NETWORK_TIMEOUT_MS = 8_000;
+const HISTORY_LIMIT = 48;
+const sources = new Set(['config-check', 'probe', 'runtime']);
+const runtimeSources = new Set(['smart_fetch', 'smart_research', 'mcp-tool', 'admin-test']);
+const actions = new Set(['configuration', 'search', 'models', 'initialize', 'scrape', 'pool', 'health', 'call']);
+const connectivityActions = new Set(['models', 'initialize', 'pool', 'health']);
+const activeProbes = new WeakSet();
+const lastCompletion = new WeakMap();
+const probeMessages = Object.freeze({
+  passed: '检测通过', not_configured: '未启用或缺少必要配置', configuration_only: '配置已核对，未发起网络请求',
+  auth_error: '凭据未通过认证', forbidden: '上游拒绝访问', billing_required: '额度或计费状态不允许调用',
+  rate_limited: '上游限制调用频率', upstream_error: '上游服务异常', timeout: '上游响应超时',
+  network_error: '未能连接上游', invalid_response: '上游返回格式不符合预期', empty_response: '上游返回空结果',
+  empty_pool: '账号池报告无可用账号', pool_unverified: '服务可达，未能确认账号池状态', provider_error: '上游未确认此次调用',
+  models_only: '模型目录可读，未实测对话', handshake_only: '握手通过，未实测搜索', pool_only: '账号池报告有可用账号，未实测问答'
+});
 // 状态过期阈值:记录超过 24h 视为过期。过期的 up/down 一律降级 warning(待真实调用确认)——
 // 状态只由真实调用/探针刷新(调用反馈制),一次失败后无人调用不该永远装死,一次成功后
 // 长期无调用也不该永远装活。paused(未配置)不参与降级。
@@ -28,11 +47,15 @@ function formatStaleAge(ts) {
   return `${Math.floor(hours / 24)} 天`;
 }
 
+function supersedesObservation(previous, next) {
+  const weaker = next.source === 'config-check' || (connectivityActions.has(next.action)
+    && (!connectivityActions.has(previous?.action) || (previous.action === 'pool' && next.action === 'health')));
+  return !(previous?.status === 'down' && next.status !== 'down' && weaker);
+}
+
 export function createMonitoringState() {
   const events = new Map();
-  // Per-service history ring buffer: up to MAX_HISTORY points {ts, status}.
-  // 48 points × 30-min auto-probe interval = ~24 h of coverage.
-  const MAX_HISTORY = 48;
+  const lastChecks = new Map();
   const histories = new Map(MONITORED_SERVICES.map((s) => [s.id, []]));
   let lastProbeAt = 0;
   return {
@@ -40,40 +63,54 @@ export function createMonitoringState() {
       const service = MONITORED_SERVICES.find((item) => item.id === serviceId);
       if (!service || event.status === 'cancelled' || event.errorType === 'cancelled') return null;
       const normalized = normalizeMonitorEvent(serviceId, event);
-      events.set(serviceId, normalized);
-      // Append to history ring and truncate to MAX_HISTORY.
-      const hist = histories.get(serviceId) ?? [];
-      hist.push({ ts: normalized.checkedAt, status: normalized.status });
-      if (hist.length > MAX_HISTORY) hist.splice(0, hist.length - MAX_HISTORY);
-      histories.set(serviceId, hist);
-      logEvent(normalized.status === 'down' ? 'warn' : 'info', 'monitoring', 'Provider status updated', {
-        service: serviceId,
-        status: normalized.status,
-        message: normalized.message,
-        responseTimeMs: normalized.responseTimeMs,
-        source: normalized.source
+      lastChecks.set(serviceId, normalized);
+      if (supersedesObservation(events.get(serviceId), normalized)) events.set(serviceId, normalized);
+      const hist = histories.get(serviceId);
+      // Configuration checks describe the latest check but never evict real sample ticks.
+      if (normalized.source !== 'config-check') {
+        hist.push(historyPoint(normalized));
+        if (hist.length > HISTORY_LIMIT) hist.shift();
+      }
+      if (!normalized.batchId) logEvent(normalized.status === 'down' ? 'warn' : 'info', 'monitoring', normalized.status === 'down' ? '渠道调用未通过' : normalized.status === 'up' ? '渠道调用通过' : '渠道状态已更新', {
+        provider: serviceId, status: normalized.status, responseTimeMs: normalized.responseTimeMs, source: normalized.source, action: normalized.action,
+        checkedAt: normalized.checkedAt, reason: normalized.reason, ...computeUptime24h(hist)
       });
       return normalized;
     },
     get(serviceId) {
       return events.get(serviceId) || null;
     },
-    getHistory(serviceId) {
-      return histories.get(serviceId) ?? [];
-    },
-    // Returns a plain object {serviceId: [{ts, status},...]} for JSON serialization / Supabase backup.
+    getLatestCheck(serviceId) { return lastChecks.get(serviceId) || null; },
+    getHistory(serviceId) { return histories.get(serviceId) ?? []; },
     exportHistory() {
-      const obj = {};
-      for (const [id, points] of histories) obj[id] = points;
-      return obj;
+      return Object.fromEntries([...histories].map(([id, points]) => {
+        const latest = lastChecks.get(id);
+        const exported = points.map((point) => ({ ...point }));
+        if (latest?.source === 'config-check') exported.push({ ...historyPoint(latest), checkOnly: true });
+        return [id, exported];
+      }));
     },
-    // Restores history from a previously exported plain object (e.g. from Supabase on startup).
     importHistory(obj) {
       if (!obj || typeof obj !== 'object') return;
       for (const [id, points] of Object.entries(obj)) {
         if (histories.has(id) && Array.isArray(points)) {
-          // Accept only the last MAX_HISTORY points per service.
-          histories.set(id, points.slice(-MAX_HISTORY));
+          const metadata = points.at(-1)?.checkOnly === true && points.at(-1)?.source === 'config-check' ? points.at(-1) : null;
+          const restored = points.slice(-HISTORY_LIMIT - 1).filter((p) => p && p !== metadata && Number.isFinite(Date.parse(p.ts))).slice(-HISTORY_LIMIT).map((p) => historyPoint({
+            ...p, checkedAt: new Date(p.ts).toISOString(),
+            // Earlier billed-channel probes all used 'probe'; without an action their kind is unverified.
+            source: p.source === 'probe' && (!actions.has(p.action) || p.action === 'configuration' || p.action === 'call') ? null : p.source
+          }));
+          histories.set(id, restored);
+          if (!lastChecks.has(id) && (metadata || restored.length)) {
+            const restoreEvent = (point) => ({ ...historyPoint({ ...point, checkedAt: point.ts }), checkedAt: point.ts,
+              message: Object.hasOwn(probeMessages, point.reason) ? probeMessages[point.reason] : '已恢复历史记录（仅保留安全状态）' });
+            const latest = metadata && Number.isFinite(Date.parse(metadata.ts)) ? restoreEvent(metadata) : restored.length ? restoreEvent(restored.at(-1)) : null;
+            if (latest) lastChecks.set(id, latest);
+            const measured = restored.reduce((previous, point) =>
+              (point.source === 'runtime' || point.source === 'probe') && supersedesObservation(previous, point) ? point : previous, null);
+            if (measured) events.set(id, restoreEvent(measured));
+            else if (latest?.source === 'config-check') events.set(id, latest);
+          }
         }
       }
     },
@@ -158,12 +195,13 @@ export function buildMonitoringSnapshot(config = {}, monitor = createMonitoringS
   const keyStatus = buildKeyStatus(config);
   const fusion = getFusionPublicConfig(config);
   const services = MONITORED_SERVICES.map((service) => {
-    const configured = isServiceConfigured(service.id, config, fusion, keyStatus);
+    const configured = isServiceConfigured(service.id, config, fusion);
     const last = monitor.get(service.id);
-    let status = last?.status || (configured ? 'warning' : 'paused');
-    let message = last?.message || (configured ? '已配置，等待最近调用或手动探针确认' : '未配置或已关闭');
+    const latest = monitor.getLatestCheck?.(service.id) || last;
+    let status = !configured ? 'paused' : last?.status || 'warning';
+    let message = !configured ? '未配置或已关闭' : last?.message || '已配置，等待调用或手动探针确认';
     const lastTs = last?.checkedAt ? Date.parse(last.checkedAt) : null;
-    if (lastTs && Number.isFinite(lastTs) && Date.now() - lastTs > STALE_STATUS_MS && last.status !== 'paused') {
+    if (configured && lastTs && Number.isFinite(lastTs) && Date.now() - lastTs > STALE_STATUS_MS && last.status !== 'paused') {
       status = 'warning';
       message = `状态已过期(${formatStaleAge(lastTs)}前的${last.status === 'up' ? '成功' : '失败'}记录),等待下次真实调用刷新`;
     }
@@ -192,9 +230,11 @@ export function buildMonitoringSnapshot(config = {}, monitor = createMonitoringS
       message,
       responseTimeMs: last?.responseTimeMs ?? null,
       checkedAt: last?.checkedAt ?? null,
-      source: last?.source || (configured ? 'config' : 'config-missing'),
+      source: last?.source ?? null,
+      action: last?.action ?? null,
+      latestCheck: latest ? { ...historyPoint(latest), message: latest.message } : null,
       history: hist,
-      uptime24h: computeUptime24h(hist),
+      ...computeUptime24h(hist),
       profile: profile
         ? {
             role: profile.role,
@@ -228,56 +268,66 @@ export function buildMonitoringSnapshot(config = {}, monitor = createMonitoringS
   };
 }
 
-export async function runMonitoringProbe({ config, monitor, force = false }) {
+export async function runMonitoringProbe({ config, monitor, force = false, deep = false, providerId = null, batchId = randomUUID() }) {
+  if (providerId !== null && !MONITOR_PROVIDER_IDS.includes(providerId)) throw new RangeError('Unknown monitoring provider');
   const state = monitor || createMonitoringState();
   const now = Date.now();
   const lastProbeAt = state.getLastProbeAt();
-  if (!force && lastProbeAt && now - lastProbeAt < PROBE_COOLDOWN_MS) {
-    return {
-      ...buildMonitoringSnapshot(config, state),
-      probe: {
-        skipped: true,
-        reason: `主动探针冷却中，${Math.ceil((PROBE_COOLDOWN_MS - (now - lastProbeAt)) / 1000)} 秒后可再次运行`
-      }
-    };
+  const remaining = PROBE_DEBOUNCE_MS - (now - (lastCompletion.get(state) ?? 0));
+  const skipped = (reason, delay) => ({ ...buildMonitoringSnapshot(config, state), probe: {
+    skipped: true, reason, retryAfterSec: Math.max(1, Math.ceil(delay / 1000))
+  } });
+  if (activeProbes.has(state)) return skipped('已有体检正在运行', PROBE_DEBOUNCE_MS);
+  if (remaining > 0) return skipped('两次体检间隔过短', remaining);
+  if (!force && lastProbeAt && now - lastProbeAt < PROBE_COOLDOWN_MS) return skipped('普通体检冷却中', PROBE_COOLDOWN_MS - (now - lastProbeAt));
+
+  const targets = providerId ? [providerId] : MONITOR_PROVIDER_IDS;
+  const provider = providerId || 'all';
+  activeProbes.add(state);
+  if (!providerId) state.setLastProbeAt(now);
+  logEvent('info', 'probe', '开始检测', { batchId, provider, action: 'batch', phase: 'start', count: targets.length });
+  try {
+    const results = await Promise.all(targets.map(async (id) => {
+      const start = Date.now();
+      const result = await measureProvider(config, id, deep);
+      const event = state.record(id, { ...result, batchId, responseTimeMs: result.source === 'probe' ? Date.now() - start : null });
+      logEvent(event.status === 'down' ? 'warn' : 'info', 'probe', event.message, {
+        batchId, provider: id, phase: 'result', action: event.action, source: event.source, status: event.status,
+        checkedAt: event.checkedAt, reason: event.reason, httpStatus: result.httpStatus, responseTimeMs: event.responseTimeMs,
+        ...computeUptime24h(state.getHistory(id))
+      });
+      return { provider: id, ...historyPoint(event), message: event.message };
+    }));
+    logEvent(results.some(({ status }) => status === 'down') ? 'warn' : 'info', 'probe', '检测批次结束', {
+      batchId, provider, action: 'batch', phase: 'finish', count: results.length, responseTimeMs: Date.now() - now
+    });
+    return { ...buildMonitoringSnapshot(config, state), probe: { skipped: false, batchId, checkedAt: new Date(now).toISOString(), results } };
+  } finally {
+    activeProbes.delete(state);
+    lastCompletion.set(state, Date.now());
   }
-
-  state.setLastProbeAt(now);
-  await Promise.allSettled([
-    probeLibreSearch(config, state),
-    probeSearch2Api(config, state),
-    probeGrok(config, state),
-    probeTavily(config, state),
-    probeFirecrawl(config, state),
-    probePerplexity(config, state),
-    probeSerper(config, state),
-    probeExa(config, state)
-  ]);
-
-  return {
-    ...buildMonitoringSnapshot(config, state),
-    probe: {
-      skipped: false,
-      checkedAt: new Date(now).toISOString()
-    }
-  };
 }
 
 function normalizeMonitorEvent(serviceId, event) {
   const status = event.status || (event.ok === true ? 'up' : event.ok === false ? 'down' : 'warning');
+  const source = sources.has(event.source) ? event.source : event.source === undefined || runtimeSources.has(event.source) ? 'runtime' : null;
+  const action = actions.has(event.action) ? event.action : source === 'runtime' ? 'call' : null;
   return {
-    serviceId,
-    status: normalizeStatus(status),
-    message: event.error != null
-      ? describeProviderFailure(event.error)
-      : sanitizeErrorMessage(event.message) || (event.ok ? '最近调用成功' : '最近调用失败'),
+    serviceId, status: normalizeStatus(status), source, action,
+    message: event.error != null ? describeProviderFailure(event.error) : sanitizeErrorMessage(event.message) || (event.ok ? '最近调用成功' : '最近调用失败'),
     responseTimeMs: Number.isFinite(event.responseTimeMs) ? Math.max(0, Math.round(event.responseTimeMs)) : null,
-    checkedAt: event.checkedAt || new Date().toISOString(),
-    source: event.source || 'runtime',
-    // SmartSearch v2：分类后的错误类型（auth_error/rate_limited/...）随事件透传，便于前端
-    // 分辨"钥匙坏了"还是"暂时限流"。纯新增字段，老事件没有它时为 null，向后兼容。
+    checkedAt: Number.isFinite(Date.parse(event.checkedAt)) ? new Date(event.checkedAt).toISOString() : new Date().toISOString(),
+    batchId: event.batchId,
+    reason: Object.hasOwn(probeMessages, event.reason) ? event.reason : null,
     errorType: typeof event.errorType === 'string' && event.errorType ? event.errorType.slice(0, 80) : null
   };
+}
+
+function historyPoint(event) {
+  return { ts: event.checkedAt, status: normalizeStatus(event.status), source: sources.has(event.source) ? event.source : null,
+    action: actions.has(event.action) ? event.action : null,
+    reason: Object.hasOwn(probeMessages, event.reason) ? event.reason : null,
+    responseTimeMs: Number.isFinite(event.responseTimeMs) ? Math.max(0, Math.round(event.responseTimeMs)) : null };
 }
 
 function normalizeStatus(status) {
@@ -293,22 +343,25 @@ function statusLabel(status) {
   }[status] || '待确认';
 }
 
-// Computes uptime percentage over the stored history window.
-// Numerator: 'up' points. Denominator: active (non-paused) points.
-// Rationale: 'paused' means the service was not configured/enabled; those periods
-// are excluded so unconfigured gaps don't artificially drag down the percentage.
-// Returns null when no active data exists (nothing to measure).
 function computeUptime24h(history) {
-  const active = history.filter((p) => p.status !== 'paused');
-  if (!active.length) return null;
-  const upCount = active.filter((p) => p.status === 'up').length;
-  return Math.round((upCount / active.length) * 1000) / 10; // one decimal place, e.g. 98.5
+  const now = Date.now();
+  const recent = history.filter((p) => {
+    const ts = Date.parse(p.ts);
+    return ts >= now - STALE_STATUS_MS && ts <= now && ['up', 'down'].includes(p.status);
+  });
+  const runtime = recent.filter((p) => p.source === 'runtime' && !connectivityActions.has(p.action));
+  const network = recent.filter((p) => p.source === 'probe' && actions.has(p.action) && !['configuration', 'call'].includes(p.action));
+  const calls = [...runtime, ...network.filter((p) => ['search', 'scrape'].includes(p.action))];
+  const connectivity = network.filter((p) => connectivityActions.has(p.action));
+  const percentage = (points) => points.length ? Math.round((points.filter((p) => p.status === 'up').length / points.length) * 1000) / 10 : null;
+  return { uptime24h: percentage(calls), uptime24hSamples: calls.length,
+    runtime24h: percentage(runtime), runtime24hSamples: runtime.length,
+    probe24h: percentage(connectivity), probe24hSamples: connectivity.length };
 }
 
-function isServiceConfigured(id, config, fusion, keyStatus) {
-  const hasKey = (key) => keyStatus.find((item) => item.id === key)?.configured;
+function isServiceConfigured(id, config, fusion) {
   if (id === 'libresearch') return Boolean(config.searchEndpoint);
-  if (id === 'search2api') return Boolean(config.searchShChatEndpoint || hasKey('search2apiCookie'));
+  if (id === 'search2api') return Boolean(getSearch2ApiBaseUrl(config.searchShChatEndpoint));
   if (id === 'grok') return Boolean(fusion.grokApiUrl && fusion.hasGrokApiKey);
   if (id === 'tavily') return Boolean(fusion.tavilyEnabled && fusion.hasTavilyCredentials);
   if (id === 'firecrawl') return Boolean(fusion.hasFirecrawlApiKey);
@@ -318,206 +371,142 @@ function isServiceConfigured(id, config, fusion, keyStatus) {
   return false;
 }
 
-async function probeLibreSearch(config, monitor) {
-  if (!config.searchEndpoint) {
-    monitor.record('libresearch', { status: 'paused', message: '未配置 LibreSearch endpoint', source: 'probe' });
-    return;
-  }
-  const startedAt = Date.now();
-  try {
-    await executeSearch({
-      endpoint: config.searchEndpoint,
-      defaultParams: config.defaultParams,
-      query: 'fusionsearch health',
-      overrides: { pageno: '1', categories: 'general' }
-    });
-    monitor.record('libresearch', {
-      ok: true,
-      message: 'LibreSearch JSON 搜索探针通过',
-      responseTimeMs: Date.now() - startedAt,
-      source: 'probe'
-    });
-  } catch (error) {
-    monitor.record('libresearch', {
-      ok: false,
-      error,
-      responseTimeMs: Date.now() - startedAt,
-      source: 'probe'
-    });
-  }
-}
+const probeQuery = 'FusionSearch health';
+const probeResult = (status, source, action, reason, httpStatus) => ({
+  status, source, action, reason, message: `${probeMessages[reason]}${httpStatus ? `（HTTP ${httpStatus}）` : ''}`,
+  ...(httpStatus ? { httpStatus } : {}), ...(status === 'down' ? { errorType: reason } : {})
+});
+const badResponse = (reason = 'invalid_response') => Object.assign(new Error(reason), { probeReason: reason });
+const authHeaders = (key) => key ? { Authorization: `Bearer ${key}` } : {};
 
-async function probeSearch2Api(config, monitor) {
-  const baseUrl = getSearch2ApiBaseUrl(config.searchShChatEndpoint);
-  if (!baseUrl) {
-    monitor.record('search2api', { status: 'paused', message: '未配置 Search-2api endpoint', source: 'probe' });
-    return;
-  }
-  const startedAt = Date.now();
-  try {
-    const response = await fetchWithTimeout(`${baseUrl}/v1/models`, {
-      headers: config.searchShApiKey ? { Authorization: `Bearer ${config.searchShApiKey}` } : undefined
-    });
-    monitor.record('search2api', {
-      ok: response.ok,
-      message: response.ok ? 'Search-2api /v1/models 探针通过' : `Search-2api models 响应 ${response.status}`,
-      responseTimeMs: Date.now() - startedAt,
-      source: 'probe'
-    });
-  } catch (error) {
-    monitor.record('search2api', {
-      ok: false,
-      error,
-      responseTimeMs: Date.now() - startedAt,
-      source: 'probe'
-    });
-  }
-}
-
-async function probeGrok(config, monitor) {
+async function measureProvider(config, id, deep) {
   const fusion = getFusionPublicConfig(config);
-  if (!fusion.grokApiUrl || !fusion.hasGrokApiKey) {
-    monitor.record('grok', { status: 'paused', message: '未配置 Grok API URL 或 Key', source: 'probe' });
-    return;
+  if (!isServiceConfigured(id, config, fusion)) return probeResult('paused', 'config-check', 'configuration', 'not_configured');
+  const mcp = fusion.tavilyProvider === 'mcp';
+  if (!deep && (['firecrawl', 'serper', 'exa'].includes(id) || (id === 'tavily' && !mcp))) {
+    return probeResult('warning', 'config-check', 'configuration', 'configuration_only');
   }
-  const startedAt = Date.now();
+  let action = ({ search2api: 'models', grok: 'models', perplexity: 'pool', firecrawl: 'scrape' })[id] || (id === 'tavily' && mcp ? 'initialize' : 'search');
   try {
-    const models = await fetchAvailableModels({ config, timeoutMs: 10_000 });
-    monitor.record('grok', {
-      ok: true,
-      message: `Grok /models 探针通过，模型 ${models.length} 个`,
-      responseTimeMs: Date.now() - startedAt,
-      source: 'probe'
-    });
-  } catch (error) {
-    monitor.record('grok', {
-      ok: false,
-      error,
-      responseTimeMs: Date.now() - startedAt,
-      source: 'probe'
-    });
-  }
-}
-
-async function probeTavily(config, monitor) {
-  const fusion = getFusionPublicConfig(config);
-  if (!fusion.tavilyEnabled || !fusion.hasTavilyCredentials) {
-    monitor.record('tavily', { status: 'paused', message: 'Tavily 未启用或未配置 Key/Token', source: 'probe' });
-    return;
-  }
-  // 只查配置：不发真实 Tavily 请求。周期性/主动探针对外真呼会让机房 IP 看起来像扫描器、
-  // 是 HF flag 的诱因之一；真实可用性由实际搜索流量体现，探针只确认已启用且凭据齐。
-  monitor.record('tavily', {
-    ok: true,
-    message: 'Tavily 已启用且凭据已配置（配置探针，未发起真实请求）',
-    responseTimeMs: 0,
-    source: 'probe'
-  });
-}
-
-async function probeFirecrawl(config, monitor) {
-  const fusion = getFusionPublicConfig(config);
-  if (!fusion.hasFirecrawlApiKey) {
-    monitor.record('firecrawl', { status: 'paused', message: '未配置 Firecrawl Key', source: 'probe' });
-    return;
-  }
-  // 只查配置：不真抓 example.com。周期性对外真呼是机房 IP 被判扫描器 / 触发 HF flag 的诱因之一；
-  // 有 Key 即视为就绪，真实可用性由实际抓取流量体现。
-  monitor.record('firecrawl', {
-    ok: true,
-    message: 'Firecrawl Key 已配置（配置探针，未发起真实抓取）',
-    responseTimeMs: 0,
-    source: 'probe'
-  });
-}
-
-async function probePerplexity(config, monitor) {
-  if (!config.perplexityApiUrl) {
-    monitor.record('perplexity', { status: 'paused', message: '未配置 PERPLEXITY_API_URL', source: 'probe' });
-    return;
-  }
-  // Derive base URL by stripping trailing /v1 suffix, then probe /pool/status or /health.
-  const base = config.perplexityApiUrl.replace(/\/v1\/?$/, '').replace(/\/$/, '');
-  const startedAt = Date.now();
-  try {
-    const response = await fetchWithTimeout(`${base}/pool/status`, { timeoutMs: 8000 });
-    monitor.record('perplexity', {
-      ok: response.ok,
-      // Treat non-200 as warning rather than down to avoid dragging overall health score.
-      status: response.ok ? 'up' : 'warning',
-      message: response.ok
-        ? 'Perplexity /pool/status 探针通过'
-        : `Perplexity /pool/status 响应 ${response.status}（标为 warning，不计入故障）`,
-      responseTimeMs: Date.now() - startedAt,
-      source: 'probe'
-    });
-  } catch {
-    // Fallback to /health; keep as warning on failure so it doesn't drag down health counts.
-    try {
-      const r2 = await fetchWithTimeout(`${base}/health`, { timeoutMs: 8000 });
-      monitor.record('perplexity', {
-        status: r2.ok ? 'up' : 'warning',
-        message: r2.ok
-          ? 'Perplexity /health 探针通过'
-          : `Perplexity /health 响应 ${r2.status}（标为 warning）`,
-        responseTimeMs: Date.now() - startedAt,
-        source: 'probe'
-      });
-    } catch (fallbackError) {
-      monitor.record('perplexity', {
-        status: 'warning',
-        message: `Perplexity 探针未到达；${describeProviderFailure(fallbackError)}`,
-        responseTimeMs: Date.now() - startedAt,
-        source: 'probe'
-      });
+    let reason = 'passed';
+    if (id === 'libresearch') {
+      const { payload } = await executeSearch({ endpoint: config.searchEndpoint, defaultParams: config.defaultParams, query: probeQuery,
+        overrides: { pageno: '1', categories: 'general', format: 'json' }, signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS) });
+      if (!Array.isArray(payload?.results)) throw badResponse();
+      if (!payload.results.some((item) => typeof item?.url === 'string' && item.url)) throw badResponse('empty_response');
+    } else if (id === 'search2api') {
+      const data = await readProbeJson(`${getSearch2ApiBaseUrl(config.searchShChatEndpoint)}/v1/models`, { headers: authHeaders(config.searchShApiKey) });
+      if (!Array.isArray(data?.data)) throw badResponse();
+      if (!data.data.some((item) => typeof item?.id === 'string' && item.id)) throw badResponse('empty_response');
+      reason = 'models_only';
+    } else if (id === 'grok') {
+      const resolved = resolveFusionConfig(config);
+      const data = await readProbeJson(`${resolved.grokApiUrl.replace(/\/+$/u, '')}/models`, { headers: authHeaders(resolved.grokApiKey) });
+      if (!Array.isArray(data?.data)) throw badResponse();
+      if (!data.data.some((item) => typeof item?.id === 'string' && item.id)) throw badResponse('empty_response');
+      reason = 'models_only';
+    } else if (id === 'perplexity') {
+      const base = config.perplexityApiUrl.replace(/\/v1\/?$/, '').replace(/\/$/, '');
+      try {
+        const pool = await readProbeJson(`${base}/pool/status`);
+        if (!validPool(pool)) throw badResponse();
+        if (pool.available === 0) return probeResult('down', 'probe', action, 'empty_pool');
+        reason = 'pool_only';
+      } catch (poolError) {
+        if ([401, 402, 403, 429].includes(poolError?.status)) throw poolError;
+        // Unreachable/malformed pool endpoint: health may prove reachability, not account usability.
+        action = 'health';
+        const health = await readProbeJson(`${base}/health`).catch(() => { action = 'pool'; throw poolError; });
+        if (health?.status !== 'healthy') throw badResponse();
+        if (validPool(health.pool) && health.pool.available === 0) return probeResult('down', 'probe', action, 'empty_pool');
+        return probeResult('warning', 'probe', action, 'pool_unverified');
+      }
+    } else if (id === 'tavily' && mcp) {
+      // Deep Tavily billing applies to REST. For a third-party MCP gateway only initialize;
+      // no tool names, tools/call, redirects, or caller-provided targets enter this probe.
+      const resolved = resolveFusionConfig(config);
+      await probeTavilyHandshake(resolved.tavilyMcpUrl, resolved.tavilyMcpToken);
+      reason = 'handshake_only';
+    } else if (id === 'tavily') {
+      // Existing REST client has an actual 90s abort deadline; keep the lock until its request settles.
+      const { results } = await executeTavilySearchOnly({ config, query: probeQuery, maxResults: 1 });
+      if (!results?.some((item) => item?.url)) throw badResponse('empty_response');
+    } else if (id === 'firecrawl') {
+      const { content } = await executeFirecrawlFetch({ config, url: 'https://example.com/', timeoutMs: NETWORK_TIMEOUT_MS });
+      if (typeof content !== 'string' || !content.trim()) throw badResponse('empty_response');
+    } else {
+      const run = id === 'serper' ? executeSerperSearch : executeExaSearch;
+      const result = await run({ config, query: probeQuery, maxResults: 1, timeoutMs: NETWORK_TIMEOUT_MS });
+      if (!result.sources?.some((item) => item?.url)) throw badResponse('empty_response');
     }
+    return probeResult('up', 'probe', action, reason);
+  } catch (error) {
+    const errorMessage = error?.message || '';
+    const rawStatus = Number(error?.status ?? error?.statusCode ?? /^(?:HTTP|Serper HTTP|Exa HTTP)\s+(\d{3})\b/iu.exec(errorMessage)?.[1]);
+    const status = rawStatus >= 400 && rawStatus <= 599 ? rawStatus : undefined;
+    const mappedClientError = /^(?:Serper|Exa) 拒绝鉴权/u.test(errorMessage) ? 'auth_error'
+      : /^Exa 额度不足（402）/u.test(errorMessage) ? 'billing_required'
+      : /^(?:Serper 额度\/速率受限|Exa 速率受限)（429）/u.test(errorMessage) ? 'rate_limited' : null;
+    const reason = ({ 401: 'auth_error', 402: 'billing_required', 403: 'forbidden', 429: 'rate_limited', 408: 'timeout', 504: 'timeout' })[status]
+      || (status >= 500 ? 'upstream_error' : mappedClientError || error?.probeReason ||
+        (['AbortError', 'TimeoutError'].some((name) => error?.name === name || error?.cause?.name === name) || /timeout|timed out|超时/iu.test(errorMessage) ? 'timeout' :
+          (error instanceof SyntaxError || /json/iu.test(errorMessage) ? 'invalid_response' : error instanceof TypeError || error?.cause instanceof TypeError ? 'network_error' : 'provider_error')));
+    return probeResult('down', 'probe', action, Object.hasOwn(probeMessages, reason) ? reason : 'provider_error', status);
   }
 }
 
-// Serper 是**按次计费**的协议源（注册送 2500 次，用尽即断）：自动探针绝不真发搜索 ——
-// 30 分钟一次真探针＝一个月约 1400 次，两个月就把免费额度烧光。这里只做配置检查，
-// 真连通性验证留给 admin 手动「测试连通」(POST /api/admin/test/serper)，一次只花 1 credit。
-async function probeSerper(config, monitor) {
-  const serper = getSerperPublicConfig(config);
-  if (!serper.hasSerperAccess) {
-    monitor.record('serper', { status: 'paused', message: 'Serper 未配置 API Key', source: 'probe' });
-    return;
-  }
-  monitor.record('serper', {
-    status: 'up',
-    message: 'Serper 已配置（配置检查，未真发搜索；连通性请点「测试连通」）',
-    source: 'probe'
-  });
+function validPool(pool) {
+  return Number.isInteger(pool?.total) && Number.isInteger(pool?.available) && pool.available >= 0 && pool.available <= pool.total;
 }
 
-// Exa 同 Serper 纪律：按量计费（$10 免费额度、每次搜索约 $0.007），自动探针只做配置检查，
-// 真连通性走 admin 手动「测试连通」(POST /api/admin/test/exa)。
-async function probeExa(config, monitor) {
-  const exa = getExaPublicConfig(config);
-  if (!exa.hasExaAccess) {
-    monitor.record('exa', { status: 'paused', message: 'Exa 未配置 API Key', source: 'probe' });
-    return;
+async function readProbeJson(address, options = {}, acceptEventStream = false) {
+  const url = new URL(address);
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw badResponse();
+  const response = await fetch(url.toString(), { ...options, redirect: 'error', signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS) });
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
+    throw Object.assign(new Error('Probe request rejected'), { status: response.status });
   }
-  monitor.record('exa', {
-    status: 'up',
-    message: 'Exa 已配置（配置检查，未真发搜索；连通性请点「测试连通」）',
-    source: 'probe'
-  });
-}
-
-async function fetchWithTimeout(url, { headers, timeoutMs = 8000 } = {}) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const isStream = acceptEventStream && response.headers.get('content-type')?.includes('text/event-stream');
+  if (!response.body) throw badResponse('empty_response');
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let bytes = 0;
   try {
-    const response = await fetch(url, {
-      headers,
-      signal: controller.signal
-    });
-    await response.text().catch(() => '');
-    return response;
-  } finally {
-    clearTimeout(timeout);
-  }
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > 262_144) throw badResponse();
+      text += decoder.decode(value, { stream: true });
+      if (isStream) {
+        const frames = text.split(/\r?\n\r?\n/u);
+        text = frames.pop();
+        for (const frame of frames) {
+          const data = frame.split(/\r?\n/u).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n');
+          if (!data) continue;
+          const message = JSON.parse(data);
+          if (message?.id === 1) return message;
+        }
+      }
+    }
+    if (isStream || !text.trim()) throw badResponse('empty_response');
+    return JSON.parse(text + decoder.decode());
+  } finally { void reader.cancel().catch(() => {}); }
+}
+
+async function probeTavilyHandshake(address, token) {
+  const data = await readProbeJson(address, {
+    method: 'POST', headers: { ...authHeaders(token), 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+      protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fusionsearch-health', version: '1.0.0' }
+    } })
+  }, true);
+  if (data?.jsonrpc !== '2.0' || data.id !== 1 || Object.hasOwn(data, 'error')
+    || !/^\d{4}-\d{2}-\d{2}$/u.test(data.result?.protocolVersion || '')
+    || typeof data.result?.serverInfo?.name !== 'string' || !data.result.serverInfo.name
+    || !data.result?.capabilities || typeof data.result.capabilities !== 'object' || Array.isArray(data.result.capabilities)) throw badResponse();
 }
 
 function endpointStatus(id, label, value, envNames) {

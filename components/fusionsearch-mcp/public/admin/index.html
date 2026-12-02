@@ -653,7 +653,7 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V5M4 19h16M8 16v-5M12 16V8M16 16v-3" /></svg>
                 <h2>8 源健康看板</h2>
               </div>
-              <p class="panel-note">最近 48 条刻度来自调用或体检。Tavily、Firecrawl、Serper、Exa 的体检只核对配置，不扣调用额度。如果记录无法区分配置检查与实测，可用率显示为未知。</p>
+              <p class="panel-note">最近 48 条刻度来自真实调用或主动体检。「一键体检」不会发起计费查询：Tavily REST、Firecrawl、Serper、Exa 只核对配置。要验证这些渠道的实际能力，请点单行「测一下」或「全源实测」。</p>
               <dl class="monitor-kpis">
                 <div><dt id="monitoringHeadline">渠道总数</dt><dd id="monitoringCount">—</dd></div>
                 <div><dt>已配置</dt><dd id="monitoringConfigured">—</dd></div>
@@ -681,10 +681,23 @@
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h4l2-7 4 14 2-7h4" /></svg>
                     一键体检
                   </button>
+                  <button class="primary-button" id="deepProbeMonitoring" type="button">全源实测（可能扣费）</button>
                 </div>
               </div>
               <div class="monitor-table-head" aria-hidden="true"><span>渠道</span><span>定位</span><span>近 48 条记录</span><span>可用率</span><span>说明</span><span>操作</span></div>
+              <p class="inline-hint">模型目录、MCP 握手和账号池检查不等于搜索或问答实测。下方实时日志会显示每次调用和检测的结果。</p>
               <div class="monitor-table" id="monitoringServices"></div>
+              <section id="liveLogPanel" class="live-log-panel" aria-labelledby="monitorLogHeading">
+                <h3 id="monitorLogHeading">实时日志</h3>
+                <div class="live-log-toolbar">
+                  <span class="live-badge" data-log-state role="status">离线</span>
+                  <label>级别 <select data-log-level aria-label="实时日志级别"><option value="">全部</option><option value="debug">调试</option><option value="info">普通</option><option value="warn">警告</option><option value="error">错误</option></select></label>
+                  <label>模块 <input data-log-scope aria-label="实时日志模块关键词" type="text" maxlength="80" placeholder="如 probe" /></label>
+                  <button data-log-pause type="button" aria-pressed="false">暂停</button>
+                  <button data-log-clear type="button">清空视图</button>
+                </div>
+                <div id="monitorLogViewer" class="log-viewer" aria-label="实时日志记录"></div>
+              </section>
             </section>
 
             <section class="panel view-panel" data-group-panel="status" data-view-panel="runtime" hidden>
@@ -738,7 +751,12 @@
                   查询日志
                 </button>
               </div>
-              <div class="log-viewer" id="logViewer"></div>
+              <div class="live-log-toolbar">
+                <span class="live-badge" data-log-state role="status">离线</span>
+                <button data-log-pause type="button" aria-pressed="false">暂停</button>
+                <button data-log-clear type="button">清空视图</button>
+              </div>
+              <div class="log-viewer" id="logViewer" aria-label="运行日志记录"></div>
             </section>
           </section>
         </main>
