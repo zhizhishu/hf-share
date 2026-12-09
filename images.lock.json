@@ -1,0 +1,287 @@
+{
+  "schemaVersion": 1,
+  "lockId": "hf-share/images.lock",
+  "generatedAt": "2026-12-08",
+  "generatedBy": "Track B · Docker 依赖层 + 上游锁定（离线运行：无 registry/release API 拉取、无 docker build、无远端写）",
+  "scope": "根 Dockerfile 的外部输入：基础镜像、GitHub release 资产、非 npm 上游源码、pnpm 工具版本。不覆盖 npm 包表（见 javascript.authority），不覆盖私库源码 SHA（见 reposLock）。",
+  "contract": {
+    "readBy": "根 Dockerfile 的 lock-check 阶段（COPY images.lock.json + repos.lock + Dockerfile，用 node 校验 schema/pinState/ARG 逐字一致），产物 /app/build-meta/images.lock.sha256 进最终镜像",
+    "enforcedInvariants": [
+      "Dockerfile 里每个上游入口的 ARG 默认值必须逐字等于本文件的 images[].ref / sources[].pinArgs[].default；pinArgs[].default 为空时必须“真的是空默认”（Dockerfile 只能写 ARG NAME 或 ARG NAME=，出现任何非空默认即失败）",
+      "pinState=pinned 必须带 digest/sha256/commit 锚；带锚但写 pending 也会失败（双向诚实）",
+      "images[].digest 必须同时是 ref 的 @后缀（digest 元数据不得与 ref 不一致）；buildFrontend 同理（syntax 首行）",
+      "pinState=pinned 时锚值必须已烘进 Dockerfile 默认值：commit / sha256（源级或逐资产）都要等于对应 ARG 的默认值，保证零 build-arg 构建也按 pin 走（不是“只有调 CI 参数时才 pin”）",
+      "任何 sha256 字段非空必须是 64 位小写 hex，任何 commit 非空必须是 40 位 hex",
+      "sources[].repo 必须在 Dockerfile 里真实出现（lock 与实现不得漂移）",
+      "Dockerfile 首行必须等于 buildFrontend.ref；必须保留无默认值的 ARG ICLOUD_HME_SHA",
+      "repos.lock 必须只有一条 KEY=<40hex> 且键名只能是 ICLOUD_HME_SHA"
+    ],
+    "boundedGuarantee": "本校验只能证明“声明与实现一致 + pinState 不夸大”：它不联网，因此不能证明 digest/sha256 与上游真实字节相符；pinState=pending_pin_on_debero 的条目仍靠 build-arg 传入值时才强校验，未传时只打印 UNPINNED。",
+    "notEnforcedHere": "digest 是否与 registry 真实 manifest 一致（本阶段不联网；只能由受控环境的 buildx imagetools / skopeo 回读）"
+  },
+  "pinStates": {
+    "pinned": "已写入实测 digest/sha256/commit，并且 Dockerfile 会用它做等值校验",
+    "pending_pin_on_debero": "尚未取得实测值（本轮离线），Dockerfile 走 build-arg 通路：传了值就强校验，不传则日志打印 UNPINNED 并继续构建。绝不填写未实测哈希"
+  },
+  "buildFrontend": {
+    "name": "dockerfile-frontend",
+    "source": "registry",
+    "ref": "docker/dockerfile:1",
+    "digest": null,
+    "pinState": "pending_pin_on_debero",
+    "notes": "Dockerfile 首行 `# syntax=docker/dockerfile:1`（浮动到最新 1.x）。build-arg 无法覆盖 syntax 指令，只能改首行；pin = 首行改成 docker/dockerfile@sha256:<digest>。"
+  },
+  "images": [
+    {
+      "name": "libresearch-base",
+      "source": "registry",
+      "ref": "libregroup/libresearch:latest@sha256:2aec5d48571f6d9adf2b7b18b2c0157e2d67997649546023e106abd5ecb98d08",
+      "buildArg": "LIBRESEARCH_IMAGE",
+      "stages": ["final"],
+      "digest": "sha256:2aec5d48571f6d9adf2b7b18b2c0157e2d67997649546023e106abd5ecb98d08",
+      "pinState": "pinned",
+      "notes": "最终运行基镜像（Void Linux glibc）。实测来源：DE-BERO run-v3/digests 的 registry 回读（2026-12-08T15:19:11Z，index digest，rc=0），已同步写入 Dockerfile ARG LIBRESEARCH_IMAGE 默认值；`docker buildx imagetools inspect` 的 Digest 字段 = 本值。"
+    },
+    {
+      "name": "node-runtime",
+      "source": "registry",
+      "ref": "node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb",
+      "buildArg": "NODE_RUNTIME_IMAGE",
+      "stages": ["lock-check", "node-runtime", "claw-builder"],
+      "digest": "sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb",
+      "pinState": "pinned",
+      "notes": "同时决定 better-sqlite3 的编译 ABI 与最终镜像里运行的 node。node-runtime 与 claw-builder 用同一个 ARG，避免两边 node 版本分叉；最终阶段另有 NODE_MODULE_VERSION 比对门禁。实测来源：run-v3/digests index digest（2026-12-08T15:19:06Z，rc=0），并与 V3 build 自身解析出的 node:22-bookworm-slim@sha256:be979e55… 逐位一致。"
+    },
+    {
+      "name": "node-icloud-web",
+      "source": "registry",
+      "ref": "node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694",
+      "buildArg": "NODE_ICLOUD_IMAGE",
+      "stages": ["icloud-web-builder"],
+      "digest": "sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694",
+      "pinState": "pinned",
+      "notes": "只编私库引擎的管理前端（产物被 go:embed 静态内嵌），不参与运行时 ABI。实测来源：run-v3/digests index digest（2026-12-08T15:19:07Z，rc=0），并与 V3 build 自身解析出的 node:22-alpine@sha256:4e5e4d77… 逐位一致。"
+    },
+    {
+      "name": "golang-build",
+      "source": "registry",
+      "ref": "golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab",
+      "buildArg": "GOLANG_BUILD_IMAGE",
+      "stages": ["icloud-builder", "cloud-cirrus-builder"],
+      "digest": "sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab",
+      "pinState": "pinned",
+      "notes": "沿用现有 tag，本轮不改版本（避免未验证的升降级）。实测来源：run-v3/digests index digest（2026-12-08T15:19:10Z，rc=0），并与 V3 build 自身解析出的 golang:1.26-alpine@sha256:ecb67f98… 逐位一致；该 index 的 linux/amd64 child = sha256:f496f8c537ed506626ee1a6913afb32c45068a48697163c088f604cc775a0c38。"
+    },
+    {
+      "name": "node-cloud",
+      "source": "registry",
+      "ref": "node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293",
+      "buildArg": "NODE_CLOUD_IMAGE",
+      "stages": ["cloud-fetcher", "cloud-scripthub"],
+      "digest": "sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293",
+      "pinState": "pinned",
+      "notes": "只用于下载 release 资产与 Script-Hub 的 pnpm 安装，不进入最终镜像，也不参与 better-sqlite3 ABI。三处 node 版本不一致是现状，本轮不做统一升级（未验证的升级比已知现状更危险）。实测来源：run-v3/digests index digest（2026-12-08T15:19:08Z，rc=0），并与 V3 build 自身解析出的 node:20-alpine@sha256:fb4cd12c… 逐位一致。"
+    }
+  ],
+  "sources": [
+    {
+      "name": "sub-store-frontend",
+      "repo": "sub-store-org/Sub-Store-Front-End",
+      "kind": "github-release-asset",
+      "stage": "cloud-fetcher",
+      "currentRef": "releases/latest/download/dist.zip",
+      "tag": null,
+      "commit": null,
+      "sha256": null,
+      "artifacts": [
+        {
+          "path": "/opt/app/frontend",
+          "asset": "dist.zip",
+          "sha256": null,
+          "sha256Arg": "SUBSTORE_FRONTEND_SHA256"
+        }
+      ],
+      "pinArgs": [
+        { "name": "SUBSTORE_FRONTEND_VERSION", "default": "", "supplies": "tag" },
+        { "name": "SUBSTORE_FRONTEND_SHA256", "default": "", "supplies": "sha256" }
+      ],
+      "pinState": "pending_pin_on_debero",
+      "notes": "Nebula 前端。当前走 releases/latest（浮动）。pin 两步：--build-arg SUBSTORE_FRONTEND_VERSION=<release tag> 把 URL 从 latest 换成固定 tag；再给 SUBSTORE_FRONTEND_SHA256 做完整性校验。两者都不传时，构建日志会打印 UNPINNED。"
+    },
+    {
+      "name": "sub-store-core",
+      "repo": "sub-store-org/Sub-Store",
+      "kind": "github-release-asset",
+      "stage": "cloud-fetcher",
+      "currentRef": "releases/latest/download/sub-store.bundle.js",
+      "tag": null,
+      "commit": null,
+      "sha256": null,
+      "artifacts": [
+        {
+          "path": "/opt/app/cloudspace-core.bundle.js",
+          "asset": "sub-store.bundle.js",
+          "sha256": null,
+          "sha256Arg": "SUBSTORE_CORE_SHA256"
+        }
+      ],
+      "pinArgs": [
+        { "name": "SUBSTORE_CORE_VERSION", "default": "", "supplies": "tag" },
+        { "name": "SUBSTORE_CORE_SHA256", "default": "", "supplies": "sha256" }
+      ],
+      "pinState": "pending_pin_on_debero",
+      "notes": "Cumulus 底核（单 bundle）。同前后端一样是 releases/latest，pin 通路 SUBSTORE_CORE_VERSION + SUBSTORE_CORE_SHA256。"
+    },
+    {
+      "name": "static-curl",
+      "repo": "moparisthebest/static-curl",
+      "kind": "github-release-asset",
+      "stage": "cloud-fetcher",
+      "currentRef": "releases/latest/download/curl-amd64",
+      "asset": "curl-amd64",
+      "tag": null,
+      "commit": null,
+      "sha256": null,
+      "artifacts": [
+        {
+          "path": "/opt/app/bin/curl",
+          "asset": "curl-amd64",
+          "sha256": null,
+          "sha256Arg": "STATIC_CURL_SHA256"
+        }
+      ],
+      "pinArgs": [
+        { "name": "STATIC_CURL_VERSION", "default": "", "supplies": "tag" },
+        { "name": "STATIC_CURL_SHA256", "default": "", "supplies": "sha256" }
+      ],
+      "pinState": "pending_pin_on_debero",
+      "notes": "静态 curl，components/cloudspace/start.sh 的 restore/backup/wait/health 依赖它，并被 COPY 进最终镜像 /usr/local/bin/curl。当前 releases/latest，pin 通路同前。"
+    },
+    {
+      "name": "http-meta",
+      "repo": "xream/http-meta",
+      "kind": "github-release-asset",
+      "stage": "cloud-fetcher",
+      "currentRef": "releases/download/1.1.0/{http-meta.bundle.js,tpl.yaml}",
+      "tag": "1.1.0",
+      "commit": null,
+      "sha256": null,
+      "artifacts": [
+        {
+          "path": "/opt/app/http-meta/http-meta.bundle.js",
+          "asset": "http-meta.bundle.js",
+          "sha256": null,
+          "sha256Arg": "HTTP_META_BUNDLE_SHA256"
+        },
+        {
+          "path": "/opt/app/http-meta/meta/tpl.yaml",
+          "asset": "tpl.yaml",
+          "sha256": null,
+          "sha256Arg": "HTTP_META_TPL_SHA256"
+        }
+      ],
+      "pinArgs": [
+        { "name": "HTTP_META_VERSION", "default": "1.1.0", "supplies": "tag" },
+        { "name": "HTTP_META_BUNDLE_SHA256", "default": "", "supplies": "sha256" },
+        { "name": "HTTP_META_TPL_SHA256", "default": "", "supplies": "sha256" }
+      ],
+      "pinState": "pending_pin_on_debero",
+      "notes": "版本本来就固定在 HTTP_META_VERSION=1.1.0（这一点比其余三个资产强），但一直没有完整性校验。本轮补上两个 sha256 校验位；上游是否发布 checksums.txt 本轮离线未核实，故不引用任何外部校验文件。"
+    },
+    {
+      "name": "mihomo",
+      "repo": "MetaCubeX/mihomo",
+      "kind": "git",
+      "stage": "cloud-cirrus-builder",
+      "currentRef": "branch/tag v1.19.27（git clone --depth 1 --branch）",
+      "tag": "v1.19.27",
+      "commit": null,
+      "sha256": null,
+      "pinArgs": [
+        { "name": "CIRRUS_UPSTREAM_TAG", "default": "v1.19.27", "supplies": "tag" },
+        { "name": "CIRRUS_UPSTREAM_COMMIT", "default": "", "supplies": "commit" }
+      ],
+      "pinState": "pending_pin_on_debero",
+      "notes": "Cirrus 内核按源码重编（rebrand 洗白 + -X constant.Version）。tag 名义固定但可被上游移动。pin = --build-arg CIRRUS_UPSTREAM_COMMIT=<40hex>：Dockerfile 改走 fetch + rev-parse 等值校验（与 icloud-hme 同一锁法）。CIRRUS_MODULE / CIRRUS_VERSION 是 rebrand 身份常量，不是上游引用，故不登记为 pin。"
+    },
+    {
+      "name": "script-hub",
+      "repo": "Script-Hub-Org/Script-Hub",
+      "kind": "git",
+      "stage": "cloud-scripthub",
+      "currentRef": "commit 1bc235b31346d553081c3d49457cfeaa5a9e2818（git fetch --depth 1 + rev-parse 等值校验；SCRIPTHUB_REF 仅在未传 COMMIT 时兜底）",
+      "tag": null,
+      "commit": "1bc235b31346d553081c3d49457cfeaa5a9e2818",
+      "sha256": null,
+      "pinArgs": [
+        { "name": "SCRIPTHUB_REF", "default": "main", "supplies": "tag" },
+        { "name": "SCRIPTHUB_COMMIT", "default": "1bc235b31346d553081c3d49457cfeaa5a9e2818", "supplies": "commit" },
+        { "name": "SCRIPTHUB_PNPM_VERSION", "default": "9.1.0", "supplies": "tool" }
+      ],
+      "pinState": "pinned",
+      "notes": "实测来源：git ls-remote https://github.com/Script-Hub-Org/Script-Hub.git refs/heads/main = 1bc235b31346d553081c3d49457cfeaa5a9e2818（2026-12-08，见 V3 报告 E6）。该 commit 的 package.json 已不含 dev self-dep \"script-hub\": \"file:\"，该锚点在 rebrand.js 里标 optional（residual host 'script.hub'=0 时才容忍缺失），其余锚点仍是硬断言。另：pnpm install --prod --no-frozen-lockfile 保持原样，其传递依赖集即使锁了 commit 也不完全可复现；是否改 --frozen-lockfile 属另一条线决策，本轮不改。"
+    }
+  ],
+  "javascript": {
+    "authority": "components/clawemail/package-lock.json",
+    "duplicatedHere": false,
+    "capturedAt": "2026-12-08（工作树状态；package-lock.json 归另一条线维护，若其依赖变动一律以它为准）",
+    "note": "npm 包的版本/integrity/resolved 只以 package-lock.json 为准（lockfileVersion 3，由 npm ci 安装），本文件不抄包表。以下两条是“为什么必须是 node 22 且 >= 22.12”的引擎依据，供 review 时不必翻 lock 文件。vite / @vitejs/plugin-react / react / @tiptap 属于构建期依赖（已在 devDependencies），因此 npm run build 之后会被 npm prune --omit=dev 剪掉；但 engines 约束在构建期仍然生效，这也是 Dockerfile 里 node 版本断言的依据。",
+    "engineConstraints": [
+      {
+        "package": "vite",
+        "version": "7.3.2",
+        "engines": "^20.19.0 || >=22.12.0",
+        "source": "components/clawemail/package-lock.json: node_modules/vite"
+      },
+      {
+        "package": "@vitejs/plugin-react",
+        "version": "5.2.0",
+        "engines": "^20.19.0 || >=22.12.0",
+        "source": "components/clawemail/package-lock.json: node_modules/@vitejs/plugin-react"
+      }
+    ],
+    "nativeModules": [
+      {
+        "package": "better-sqlite3",
+        "version": "12.9.0",
+        "engines": "20.x || 22.x || 23.x || 24.x || 25.x",
+        "compiledIn": "claw-builder（node:22-bookworm-slim + python3/make/g++；无预编译包时源码编译回退）",
+        "verifiedIn": "最终 Void 基镜像的 RUN：NODE_MODULE_VERSION 比对 + better_sqlite3.node 存在性 + 内存库 select 1 冒烟",
+        "note": "跨基镜像（Debian bookworm → Void glibc）的加载在最终镜像里断言；本轮离线未执行该断言，不宣称已通过。"
+      }
+    ],
+    "recheckOffline": "node -e \"const l=require('./components/clawemail/package-lock.json');console.log(l.lockfileVersion,l.packages['node_modules/vite'].version,l.packages['node_modules/vite'].engines)\""
+  },
+  "reposLock": {
+    "path": "repos.lock",
+    "keys": ["ICLOUD_HME_SHA"],
+    "format": "KEY=<40hex>，且整个文件只能有这一条赋值（scripts/bump-lock.py 与 CI 都硬编码该契约）",
+    "valueDuplicatedHere": false,
+    "pinned": true,
+    "notes": "私库源码是全仓唯一做到 40hex 完整锁定的一处（Dockerfile 内 fetch --depth 1 <SHA> + rev-parse 等值校验）。本文件不复制其值，避免两处真源漂移；需要证据时读 repos.lock 或镜像内的 APP_GIT_SHA/ICLOUD_HME_SHA 戳。"
+  },
+  "verification": {
+    "digestsFetchedInThisRun": true,
+    "why": "images[] 与 sources[script-hub] 已填入实测值（DE-BERO run-v3/digests registry 回读 + git ls-remote，2026-12-08），并同步烘进 Dockerfile ARG 默认值；buildFrontend（docker/dockerfile:1）与 GitHub release 资产（sub-store 前后端、static-curl、http-meta、mihomo）仍为 pending_pin_on_debero——未取到实测值的一律继续留 pending，不填未实测哈希。",
+    "completionPath": [
+      "基础镜像：在受控环境执行 docker buildx imagetools inspect <repo:tag>（或 skopeo inspect --format '{{.Digest}}'），把 digest 写进 images[].digest，并把 images[].ref 与 Dockerfile 对应 ARG 默认值同时改成 repo@sha256:<digest>（lock-check 会强制两者逐字一致）。",
+      "release 资产：下载后 sha256sum，写进 sources[].sha256 / artifacts[].sha256；同时把 <tag> 写进 sources[].tag 并通过 --build-arg <X>_VERSION 固定 URL。Dockerfile 的 check_sha 在传值时强校验，缺失时打印 UNPINNED。",
+      "git 源：git ls-remote <repo> <branch> 取 40hex commit，写进 sources[].commit，构建时传 --build-arg <COMMIT_ARG>=<sha>（Dockerfile 做 rev-parse 等值校验）。",
+      "全部 pinned 之后，把本文件 pinState 统一改成 pinned；只要还有一个 pending_pin_on_debero，就不得在任何文档里把该镜像描述为“按 digest 发布”。"
+    ],
+    "buildTimeGates": [
+      "lock-check 阶段：lock 与 Dockerfile ARG 逐字对齐 + pinState 诚实性 + repos.lock 契约",
+      "node-runtime 阶段：node 版本满足 vite@7 engines（^20.19.0 || >=22.12.0）",
+      "cloud-fetcher / cloud-scripthub / cloud-cirrus-builder：传了 sha256 / commit 就做等值校验",
+      "最终阶段：基础镜像 digest 格式检查（仅格式）+ better-sqlite3 NODE_MODULE_VERSION 比对与内存库冒烟"
+    ],
+    "reproducibilityEvidence": [
+      "npm ls --omit=dev --all（在 /app/mail 下，或 components/clawemail 本地）",
+      "pip freeze（/opt/search2api-venv、/opt/pplx-venv）",
+      "go version -m /app/icloud-hme/icloud-hme 与 /opt/app/http-meta/meta/http-meta",
+      "cat /app/build-meta/images.lock.sha256（本文件指纹）"
+    ],
+    "notClaimed": "本文件不宣称同一把锁两次构建得到同一 OCI digest（方案 §4.3：digest 只作“这堆字节被验收过”的指纹，不是一致性证明）。"
+  }
+}

@@ -1,83 +1,633 @@
-name: Smoke Test (docker run 三入口)
+name: Smoke test (post-push review, digest-pinned)
 
-# 云端冒烟测: 拉 GHCR 镜像在 CI 里真跑起来, 轮询三入口"真就绪"。
-# 完全不碰 HF —— 上 HF 前先在干净 Linux 里验证镜像能起 + 路由通, 避免在 HF 反复试错触发 flag。
-# 严格判据: 404/502/000 = 子服务未起或路由错, 不算就绪; 只认 200/301/302/303/401
-# (真页面 / 封面锁屏 / 重定向 / 门要求)。轮询等真就绪, 失败时打印 curl -i + 容器日志诊断。
+# ============================================================================
+# 推后复核 —— 不是发布前置门禁
+# ----------------------------------------------------------------------------
+# 只复核「已经存在于 GHCR 的某个 digest」，因此必须显式给出 image_digest：
+#   · 按 digest pull（绝不拉 :latest，也不按 tag 解析）；tag 输入直接判错；
+#   · 匿名 pull：不登录、不读 GHCR 凭据、没有 packages 权限，也从不推送；
+#   · 门禁配置是显式隔离 profile（不是生产 E2E）：ADMIN_AUTH_ENABLED=true + 随机假 ADMIN_TOKEN
+#     （与邮箱 ADMIN_PASSWORD 相互独立）、SITE_GATE_ENABLED=false（根页公开、/ext 不套父门）；
+#     两个开关都显式写出，绝不依赖“没配就是关”的默认值；不注入任何真实 secret。
+#   · 运行容器只用本次运行随机生成的假凭据，并显式关闭云持久化。
+# 断言必须是「真内容 / 真 schema / 真状态码」，不是打印期望值：
+#   /                      ocean 入口真页面（标题 + cover DOM + 三入口 wiring + /entry 资产非 HTML）
+#   /health                版本戳逐字段等于期望 gitSha / privateSha（builtAt 格式或显式期望值）
+#   /clawemail/            控制台 HTML + 从页面里取「实际」JS/CSS hash 资产，校验类型且不是 HTML
+#   /clawemail/ext/open_api/settings   公开 4 字段 schema（domains/prefix/needAuth/enableSendMail）精确相等
+#   /clawemail/api/*       未授权 401 + JSON error 信封；同端点用假口令 200 + JSON 形状（证明不是一律 401）
+#   /cloudspace/           303 → 锁屏真页面（挂载前缀保留），并校验网关 health 的 JSON schema
+# 故意跑坏的负例：篡改 expected_* 输入、或让某个子服务起不来（容器退出/入口不 200）都必须红。
+# 本文件不生成任何镜像、不写 GHCR。
+# ============================================================================
 on:
   workflow_dispatch:
+    inputs:
+      image_digest:
+        description: "Required: existing registry digest (sha256:<64 hex>). Tags are rejected."
+        required: true
+        type: string
+      expected_git_sha:
+        description: "Required: expected APP_GIT_SHA baked in the image (40 hex)."
+        required: true
+        type: string
+      expected_private_sha:
+        description: "Required: expected ICLOUD_HME_SHA baked in the image (40 hex)."
+        required: true
+        type: string
+      expected_built_at:
+        description: "Optional: expected APP_BUILT_AT (YYYY-MM-DDTHH:MM:SSZ). Empty = require a valid stamp."
+        required: false
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BASE: http://127.0.0.1:3000
+      READY_TIMEOUT_SECONDS: "300"
     steps:
-      - name: Pull GHCR image (public, 匿名可拉)
-        run: docker pull ghcr.io/${{ github.repository }}:latest
-
-      - name: Run container (三合一, MOUNT_MAIL/MOUNT_SUBSTORE=on, 不接 Supabase)
+      - name: Validate inputs and pin the image reference
+        env:
+          IN_DIGEST: ${{ inputs.image_digest }}
+          IN_GIT_SHA: ${{ inputs.expected_git_sha }}
+          IN_PRIVATE_SHA: ${{ inputs.expected_private_sha }}
+          IN_BUILT_AT: ${{ inputs.expected_built_at }}
+        shell: bash
         run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          digest="$(printf '%s' "${IN_DIGEST}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' \
+            || fail "image_digest must be an exact 'sha256:<64 hex>' digest (never a tag); got '${IN_DIGEST}'"
+
+          git_sha="$(printf '%s' "${IN_GIT_SHA}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          printf '%s' "$git_sha" | grep -Eq '^[0-9a-f]{40}$' \
+            || fail "expected_git_sha must be exactly 40 hex chars; got '${IN_GIT_SHA}'"
+
+          private_sha="$(printf '%s' "${IN_PRIVATE_SHA}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          printf '%s' "$private_sha" | grep -Eq '^[0-9a-f]{40}$' \
+            || fail "expected_private_sha must be exactly 40 hex chars; got '${IN_PRIVATE_SHA}'"
+
+          built_at="$(printf '%s' "${IN_BUILT_AT}" | tr -d '[:space:]')"
+          if [ -n "$built_at" ]; then
+            printf '%s' "$built_at" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' \
+              || fail "expected_built_at must look like YYYY-MM-DDTHH:MM:SSZ; got '${IN_BUILT_AT}'"
+          fi
+
+          repo="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "IMAGE_REF=ghcr.io/${repo}@${digest}"
+            echo "IMAGE_DIGEST=${digest}"
+            echo "EXPECTED_GIT_SHA=${git_sha}"
+            echo "EXPECTED_PRIVATE_SHA=${private_sha}"
+            echo "EXPECTED_BUILT_AT=${built_at}"
+          } >> "$GITHUB_ENV"
+          echo "pinned image ref: ghcr.io/${repo}@${digest}"
+          echo "expected stamps : git=${git_sha} private=${private_sha} builtAt=${built_at:-<format-only>}"
+
+      - name: Pull pinned image by digest (anonymous, no registry login)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! docker pull "$IMAGE_REF"; then
+            echo "::error::anonymous pull of ${IMAGE_REF} failed. This review pulls the public package by digest only; it never logs in or uses a registry token."
+            exit 1
+          fi
+          repo_digests="$(docker image inspect --format '{{json .RepoDigests}}' "$IMAGE_REF")"
+          if ! printf '%s' "$repo_digests" | grep -qF "$IMAGE_DIGEST"; then
+            echo "::error::pulled image RepoDigests ${repo_digests} does not contain the requested digest ${IMAGE_DIGEST}"
+            exit 1
+          fi
+          image_id="$(docker image inspect --format '{{.Id}}' "$IMAGE_REF")"
+          echo "IMAGE_ID=${image_id}" >> "$GITHUB_ENV"
+          echo "pulled ${IMAGE_REF}"
+          echo "image id (config digest): ${image_id}"
+
+      # 先把「这次复核的字节」钉死：镜像 config 里烘进去的版本戳必须等于输入期望值。
+      - name: Verify image config stamps match the expected pair
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker image inspect "$IMAGE_REF" > /tmp/smoke-image.json
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          image = json.load(open("/tmp/smoke-image.json", encoding="utf-8"))[0]
+          config = image.get("Config") or {}
+          env = {}
+          for entry in config.get("Env") or []:
+              key, _, value = entry.partition("=")
+              env[key] = value
+
+          expected = {
+              "APP_GIT_SHA": os.environ["EXPECTED_GIT_SHA"],
+              "ICLOUD_HME_SHA": os.environ["EXPECTED_PRIVATE_SHA"],
+          }
+          expected_built = os.environ.get("EXPECTED_BUILT_AT") or ""
+
+          errors = []
+          for name, value in expected.items():
+              if env.get(name) != value:
+                  errors.append(f"image config {name}={env.get(name)!r} != expected {value!r}")
+          if expected_built and env.get("APP_BUILT_AT") != expected_built:
+              errors.append(
+                  f"image config APP_BUILT_AT={env.get('APP_BUILT_AT')!r} != expected {expected_built!r}"
+              )
+          if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", env.get("APP_BUILT_AT", "")):
+              errors.append("image config APP_BUILT_AT is not a UTC Z timestamp (candidate not stamped)")
+
+          print("image env APP_GIT_SHA   =", env.get("APP_GIT_SHA"))
+          print("image env ICLOUD_HME_SHA=", env.get("ICLOUD_HME_SHA"))
+          print("image env APP_BUILT_AT  =", env.get("APP_BUILT_AT"))
+
+          if errors:
+              for error in errors:
+                  print(f"::error::{error}")
+              sys.exit(1)
+          print("pulled image stamps match the requested (git sha, private sha, built_at)")
+          PY
+
+      # profile：三合一（MOUNT_MAIL/MOUNT_SUBSTORE=on），iCloud 引擎不启用（无引擎凭据，
+      # 引擎/数据面验收属于 DE-BERO 候选矩阵），云持久化显式关闭，只用本次运行生成的假口令。
+      - name: Run isolated container (dummy credentials, cloud persistence off)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 运行期假凭据：两个相互独立的 random 值，只注入本容器、不回显；不是任何真实口令。
+          # 父管理面 fail-closed 显式开（ADMIN_AUTH_ENABLED=true + ADMIN_TOKEN），邮箱口令另用 ADMIN_PASSWORD。
+          ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          ADMIN_TOKEN="$(openssl rand -hex 24)"
+          echo "::add-mask::${ADMIN_PASSWORD}"
+          echo "::add-mask::${ADMIN_TOKEN}"
+          export ADMIN_PASSWORD ADMIN_TOKEN
+          if [ "$ADMIN_PASSWORD" = "$ADMIN_TOKEN" ]; then
+            echo "::error::generated mail password and admin token are identical; refusing to run"
+            exit 1
+          fi
+          echo "SMOKE_ADMIN_PASSWORD=${ADMIN_PASSWORD}" >> "$GITHUB_ENV"
+
+          # 显式隔离 profile（不是生产 E2E）：父管理面 fail-closed 开；封面门显式关。
+          docker rm -f claw >/dev/null 2>&1 || true
           docker run -d --name claw \
-            -p 3000:3000 \
+            -p 127.0.0.1:3000:3000 \
             -e PORT=3000 \
+            -e ADMIN_PASSWORD \
+            -e ADMIN_AUTH_ENABLED=true \
+            -e ADMIN_TOKEN \
+            -e SITE_GATE_ENABLED=false \
             -e MOUNT_MAIL=on \
             -e MOUNT_SUBSTORE=on \
+            -e MOUNT_ICLOUD=off \
             -e HTTP_META_NODE_MAX_OLD_SPACE_SIZE=512 \
             -e CLOUDSPACE_CORE_NODE_MAX_OLD_SPACE_SIZE=512 \
-            ghcr.io/${{ github.repository }}:latest
-          echo "container started"
+            -e SUBSTORE_COVER_ENABLED=false \
+            -e CLOUDSPACE_PRODUCT_NAME=CloudSpace \
+            -e SUPABASE_URL= \
+            -e SUPABASE_SERVICE_KEY= \
+            -e SUPABASE_SERVICE_ROLE_KEY= \
+            -e SUPABASE_BACKUP_ENABLED=false \
+            "$IMAGE_REF"
 
-      - name: Probe 三入口 (严格判据, 轮询等真就绪 ~240s)
+          # 双重校验运行身份：① 引用串就是本次 digest；② 容器实际使用的 image id
+          # 必须等于 pull 后核对过 RepoDigests 的那个 .Id（Config.Image 只是引用字符串，单靠它不够）。
+          run_ref="$(docker inspect --format '{{.Config.Image}}' claw)"
+          printf '%s' "$run_ref" | grep -qF "$IMAGE_DIGEST" \
+            || { echo "::error::container was started from '${run_ref}', which is not the pinned digest ${IMAGE_DIGEST}"; exit 1; }
+          run_image_id="$(docker inspect --format '{{.Image}}' claw)"
+          if [ "${run_image_id}" != "${IMAGE_ID}" ]; then
+            echo "::error::running container image id ${run_image_id} != verified pulled image id ${IMAGE_ID}: the container is not running the reviewed digest bytes"
+            exit 1
+          fi
+          echo "container started from ${run_ref} (image id ${run_image_id} == verified ${IMAGE_ID})"
+
+      - name: Wait for readiness (bounded, fails closed)
+        shell: bash
         run: |
-          set +e
-          BASE=http://127.0.0.1:3000
-          # 就绪 = 真页面/封面/重定向/门要求; 404(路由未匹配/子服务未起) / 502(反代目标不可达)
-          # / 000(连不上) 一律 NOT ready, 继续轮询。
-          is_ready() { case "$1" in 200|301|302|303|401) return 0;; *) return 1;; esac; }
-          ok_root=""; ok_email=""; ok_cloud=""; ok_fusion=""
-          last_r=""; last_e=""; last_c=""; last_f=""
-          for i in $(seq 1 80); do
-            sleep 3
-            if ! docker ps --format '{{.Names}}' | grep -q '^claw$'; then
-              echo "::error::容器在第 ${i} 轮已退出 (镜像起不来)"
-              docker inspect claw --format '退出码={{.State.ExitCode}}' 2>/dev/null
-              docker logs claw 2>&1 | tail -120
+          set -uo pipefail
+          probe() { curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$@" 2>/dev/null || true; }
+          deadline=$(( $(date +%s) + READY_TIMEOUT_SECONDS ))
+          ready_health=0; ready_root=0; ready_email=0; ready_cloud=0
+          last="(none)"
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            if ! docker ps --format '{{.Names}}' | grep -qx 'claw'; then
+              echo "::error::container exited before becoming ready (image cannot start)"
+              docker inspect claw --format 'exit code={{.State.ExitCode}}' || true
+              docker logs claw 2>&1 | tail -200 || true
               exit 1
             fi
-            code_root=$(curl -s -o /tmp/root.html -w '%{http_code}' -H 'Accept: text/html' "$BASE/" 2>/dev/null)
-            code_email=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/clawemail/" 2>/dev/null)
-            code_cloud=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/cloudspace/" 2>/dev/null)
-            code_fusion=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/fusionsearch-mcp" 2>/dev/null)
-            last_r=$code_root; last_e=$code_email; last_c=$code_cloud; last_f=$code_fusion
-            echo "[${i}] / =${code_root}  /clawemail/ =${code_email}  /cloudspace/ =${code_cloud}  /fusionsearch-mcp =${code_fusion}"
-            [ "$code_root" = "200" ] && ok_root=1
-            is_ready "$code_email" && ok_email=1
-            is_ready "$code_cloud" && ok_cloud=1
-            is_ready "$code_fusion" && ok_fusion=1
-            if [ -n "$ok_root" ] && [ -n "$ok_email" ] && [ -n "$ok_cloud" ] && [ -n "$ok_fusion" ]; then
-              echo "✓✓ 三入口真就绪 (第 ${i} 轮)"
-              break
+            c_health="$(probe "$BASE/health")";           c_health="${c_health:-000}"
+            c_root="$(probe -H 'Accept: text/html' "$BASE/")"; c_root="${c_root:-000}"
+            c_email="$(probe -H 'Accept: text/html' "$BASE/clawemail/")"; c_email="${c_email:-000}"
+            c_cloud="$(probe -H 'Accept: text/html' "$BASE/cloudspace/")"; c_cloud="${c_cloud:-000}"
+            last="/health=${c_health} /=${c_root} /clawemail/=${c_email} /cloudspace/=${c_cloud}"
+            echo "[$(date -u +%H:%M:%S)] ${last}"
+            [ "$c_health" = "200" ] && ready_health=1
+            [ "$c_root" = "200" ] && ready_root=1
+            [ "$c_email" = "200" ] && ready_email=1
+            [ "$c_cloud" = "303" ] && ready_cloud=1
+            if [ "$ready_health" = "1" ] && [ "$ready_root" = "1" ] && [ "$ready_email" = "1" ] && [ "$ready_cloud" = "1" ]; then
+              echo "ready: fusion /health + / + /clawemail/ + /cloudspace/ all respond"
+              exit 0
             fi
+            sleep 5
           done
-          echo "=================== 判定 ==================="
-          echo "  / (海洋入口)            : ${ok_root:-FAIL} (末次码=${last_r})"
-          echo "  /clawemail/ (邮箱)       : ${ok_email:-FAIL} (末次码=${last_e})"
-          echo "  /cloudspace/ (订阅)      : ${ok_cloud:-FAIL} (末次码=${last_c})"
-          echo "  /fusionsearch-mcp (搜索) : ${ok_fusion:-FAIL} (末次码=${last_f})"
-          if [ -n "$ok_root" ] && [ -n "$ok_email" ] && [ -n "$ok_cloud" ] && [ -n "$ok_fusion" ]; then
-            echo "=== / 海洋入口 响应首 300 字节 ==="
-            head -c 300 /tmp/root.html 2>/dev/null; echo
-            echo "::notice::✓ 三入口真就绪, 镜像可上 HF"
-            exit 0
-          fi
-          echo "::error::✗ 有入口未就绪 —— 诊断如下"
-          for p in /clawemail/ /cloudspace/ /fusionsearch-mcp; do
-            echo "===== curl -i ${p} (末态响应头) ====="
-            curl -s -i "$BASE$p" 2>&1 | head -18
+          echo "::error::entries not ready within ${READY_TIMEOUT_SECONDS}s (last: ${last})"
+          for p in / /health /clawemail/ /cloudspace/; do
+            echo "===== curl -i ${p} (final state) ====="
+            curl -sS -i --max-time 10 -H 'Accept: text/html' "$BASE$p" 2>&1 | head -30 || true
           done
-          echo "===== 完整容器日志 (tail 250) ====="
-          docker logs claw 2>&1 | tail -250
+          echo "===== container logs (tail 250) ====="
+          docker logs claw 2>&1 | tail -250 || true
           exit 1
+
+      # 抓真响应：页面、从页面里发现的「实际」资产路径、公开 schema、未授权/授权对照、CloudSpace 锁屏。
+      - name: Fetch probes
+        shell: bash
+        run: |
+          set -uo pipefail
+          SMOKE_DIR="${RUNNER_TEMP}/smoke-probes"
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR"
+
+          get() { # get <name> <path> [extra curl args...]
+            local name="$1" path="$2"
+            shift 2
+            curl -sS --max-time 40 -D "$SMOKE_DIR/$name.hdr" -o "$SMOKE_DIR/$name.body" \
+                 -w '%{http_code}' "$@" "${BASE}${path}" > "$SMOKE_DIR/$name.code" 2> "$SMOKE_DIR/$name.err" \
+              || printf '000' > "$SMOKE_DIR/$name.code"
+            printf '%s' "$path" > "$SMOKE_DIR/$name.path"
+          }
+
+          # 父应用只在 Accept 含 text/html 时才把 / 出海洋入口页（否则落到无路由的 404）；
+          # 所以这里必须带与浏览器一致的 Accept，不能用裸 / 当探针。
+          get root / -H 'Accept: text/html'
+          get health /health
+          get email /clawemail/ -H 'Accept: text/html'
+          get cloud /cloudspace/ -H 'Accept: text/html'
+          get ext /clawemail/ext/open_api/settings
+          get api_unauth /clawemail/api/mailboxes
+          get api_auth /clawemail/api/mailboxes -H "x-admin-password: ${SMOKE_ADMIN_PASSWORD:?SMOKE_ADMIN_PASSWORD not set}"
+          get cs_health /cloudspace/__cloudspace/health
+
+          # 资产路径从真页面里取（不硬编码 hash）；取不到就写下空路径，由断言步骤报错。
+          root_asset="$(grep -oE 'src="/entry/[^"]+\.js"' "$SMOKE_DIR/root.body" | head -1 | sed -E 's/^src="//; s/"$//')" || true
+          if [ -n "${root_asset:-}" ]; then get root_asset "$root_asset"; else printf '' > "$SMOKE_DIR/root_asset.path"; fi
+
+          email_js="$(grep -oE 'src="/clawemail/assets/[^"]+\.js"' "$SMOKE_DIR/email.body" | head -1 | sed -E 's/^src="//; s/"$//')" || true
+          email_css="$(grep -oE 'href="/clawemail/assets/[^"]+\.css"' "$SMOKE_DIR/email.body" | head -1 | sed -E 's/^href="//; s/"$//')" || true
+          if [ -n "${email_js:-}" ]; then get email_js "$email_js"; else printf '' > "$SMOKE_DIR/email_js.path"; fi
+          if [ -n "${email_css:-}" ]; then get email_css "$email_css"; else printf '' > "$SMOKE_DIR/email_css.path"; fi
+
+          cloud_lock="$(grep -i '^location:' "$SMOKE_DIR/cloud.hdr" | head -1 | sed -E 's/^[^:]+:[[:space:]]*//' | tr -d '\r')" || true
+          case "${cloud_lock:-}" in
+            /cloudspace/*) get cloud_lock "$cloud_lock" -H 'Accept: text/html' ;;
+            *) printf '' > "$SMOKE_DIR/cloud_lock.path" ;;
+          esac
+
+          echo "SMOKE_DIR=${SMOKE_DIR}" >> "$GITHUB_ENV"
+          for name in root root_asset health email email_js email_css ext api_unauth api_auth cloud cloud_lock cs_health; do
+            printf '%-12s %-4s %s\n' "$name" "$(tr -d '\r\n' < "$SMOKE_DIR/$name.code" 2>/dev/null || printf 'n/a')" "$(cat "$SMOKE_DIR/$name.path" 2>/dev/null)"
+          done
+
+      - name: Assert HTML and asset contracts
+        shell: bash
+        run: |
+          set -uo pipefail
+          SMOKE_DIR="${SMOKE_DIR:?SMOKE_DIR not set}"
+          FAILS=0
+
+          pass() { printf 'PASS  %s\n' "$*"; }
+          fail() { printf '::error::%s\n' "$*"; printf 'FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
+
+          code() {
+            if [ -f "$SMOKE_DIR/$1.code" ]; then tr -d '\r\n' < "$SMOKE_DIR/$1.code"; else printf 'missing'; fi
+          }
+          hdr() {
+            local file="$SMOKE_DIR/$1.hdr"
+            [ -f "$file" ] || return 1
+            grep -i "^$2:" "$file" | head -1 | sed -E 's/^[^:]+:[[:space:]]*//' | tr -d '\r'
+          }
+          has()   { [ -f "$SMOKE_DIR/$1.body" ] && grep -qF -- "$2" "$SMOKE_DIR/$1.body"; }
+          body_matches() { [ -f "$SMOKE_DIR/$1.body" ] && grep -Eq -- "$2" "$SMOKE_DIR/$1.body"; }
+          path_of() { cat "$SMOKE_DIR/$1.path" 2>/dev/null || true; }
+
+          expect_code() {
+            local got; got="$(code "$1")"
+            if [ "$got" = "$2" ]; then pass "$3 -> HTTP $got"; else fail "$3 expected HTTP $2, got $got"; fi
+          }
+          expect_ct() {
+            local ct; ct="$(hdr "$1" content-type || true)"
+            if printf '%s' "$ct" | grep -Eqi "$2"; then pass "$3 content-type '${ct}'"
+            else fail "$3 expected content-type /$2/, got '${ct}'"; fi
+          }
+          expect_marker() {
+            if has "$1" "$2"; then pass "$3"; else fail "$3 (marker not found: $2)"; fi
+          }
+          expect_code_in() { # expect_code_in <name> <label> <code>...
+            local name="$1" label="$2" got; shift 2
+            got="$(code "$name")"
+            local want
+            for want in "$@"; do
+              [ "$got" = "$want" ] && { pass "${label} -> HTTP ${got}"; return 0; }
+            done
+            fail "${label} expected HTTP in {$*}, got ${got}"
+          }
+
+          # ---- / : ocean 入口真页面 ----
+          expect_code root 200 "GET / (Accept: text/html)"
+          expect_ct root 'text/html' "GET /"
+          expect_marker root '<title>claw.</title>' "GET / serves the ocean entry document"
+          expect_marker root 'id="cover-root"' "GET / contains the cover DOM (#cover-root)"
+          expect_marker root "__ENTRY_EMAIL__='/clawemail/'" "GET / wires the /clawemail/ entry"
+
+          root_asset="$(path_of root_asset)"
+          if [ -n "$root_asset" ]; then
+            expect_code root_asset 200 "GET ${root_asset} (asset referenced by /)"
+            expect_ct root_asset 'javascript|ecmascript' "GET ${root_asset}"
+            # 响应体是否“以 HTML 文档开头”由 body-contracts 步骤做前缀判定（不做全文子串拒绝）。
+          else
+            fail "GET / does not reference any /entry/*.js asset (entry bundle missing from the image?)"
+          fi
+
+          # ---- /clawemail/ 真页面 + 实际构建资产 ----
+          # 不钉死某个 UI 版本的标题/根节点（UI 重构可改），只要求：是应用文档（非代理兜底页）、
+          # 引用 /clawemail/assets/ 下的真实构建产物，且这些产物不是 HTML。
+          expect_code email 200 "GET /clawemail/"
+          expect_ct email 'text/html' "GET /clawemail/"
+          if body_matches email '<title>[^<]+</title>'; then
+            pass "GET /clawemail/ has a non-empty <title> (app document)"
+          else
+            fail "GET /clawemail/ has no non-empty <title> (not an app document?)"
+          fi
+          if has email '__ENTRY_EMAIL__'; then
+            fail "GET /clawemail/ returned the ocean entry page instead of the console (proxy fallback)"
+          else
+            pass "GET /clawemail/ is the console document, not the ocean entry page"
+          fi
+
+          email_js="$(path_of email_js)"
+          email_css="$(path_of email_css)"
+          if [ -n "$email_js" ]; then
+            expect_code email_js 200 "GET ${email_js} (JS asset referenced by /clawemail/)"
+            expect_ct email_js 'javascript|ecmascript' "GET ${email_js}"
+          else
+            fail "GET /clawemail/ index.html references no /clawemail/assets/*.js (subpath build broken, root-relative base?)"
+          fi
+          if [ -n "$email_css" ]; then
+            expect_code email_css 200 "GET ${email_css} (CSS asset referenced by /clawemail/)"
+            expect_ct email_css 'text/css' "GET ${email_css}"
+          else
+            fail "GET /clawemail/ index.html references no /clawemail/assets/*.css (subpath build broken, root-relative base?)"
+          fi
+
+          # ---- /health : 200 + JSON（版本戳在下一步逐字段比对）----
+          expect_code health 200 "GET /health"
+          expect_ct health 'application/json' "GET /health"
+
+          # ---- /clawemail/ext/open_api/settings : 200 + JSON（4 字段 schema 在下一步精确比对）----
+          # 无父门：该请求不带任何父凭据（无 Cookie / 无 x-admin-*），仍必须返回公开 4 字段 JSON；
+          # 若父封面门/管理门被错误前移到 /ext，这里会变 401/302/HTML 而失败。
+          expect_code ext 200 "GET /clawemail/ext/open_api/settings"
+          expect_ct ext 'application/json' "GET /clawemail/ext/open_api/settings"
+
+          # ---- /clawemail/api/* : 未授权必须 401 + JSON 信封；同端点假口令 200 + JSON（正负对照）----
+          expect_code api_unauth 401 "GET /clawemail/api/mailboxes without credentials"
+          expect_ct api_unauth 'application/json' "GET /clawemail/api/mailboxes without credentials"
+          expect_code api_auth 200 "GET /clawemail/api/mailboxes with dummy x-admin-password"
+          expect_ct api_auth 'application/json' "GET /clawemail/api/mailboxes with dummy x-admin-password"
+
+          # ---- /cloudspace/__cloudspace/health : 网关健康 JSON（200=上游全ok, 503=网关在但上游未ok）----
+          expect_code_in cs_health "GET /cloudspace/__cloudspace/health" 200 503
+          expect_ct cs_health 'application/json' "GET /cloudspace/__cloudspace/health"
+
+          # ---- /cloudspace/ : 303 -> 锁屏真页面（挂载前缀保留）----
+          expect_code cloud 303 "GET /cloudspace/ (Accept: text/html, no access-lock cookie)"
+          loc="$(hdr cloud location || true)"
+          case "$loc" in
+            /cloudspace/__lock/login*) pass "GET /cloudspace/ redirects to ${loc} (mount prefix preserved)" ;;
+            *) fail "GET /cloudspace/ Location '${loc}' is not /cloudspace/__lock/login... (mount prefix broken?)" ;;
+          esac
+          if [ -n "$(path_of cloud_lock)" ]; then
+            expect_code cloud_lock 200 "GET $(path_of cloud_lock) (access lock page)"
+            expect_ct cloud_lock 'text/html' "GET $(path_of cloud_lock)"
+            expect_marker cloud_lock '<title>CloudSpace Access</title>' "GET $(path_of cloud_lock) serves the real lock page"
+            expect_marker cloud_lock 'action="/cloudspace/__lock/login"' "GET $(path_of cloud_lock) posts back under the /cloudspace mount"
+            expect_marker cloud_lock 'name="password"' "GET $(path_of cloud_lock) contains the access-password form field"
+          else
+            fail "GET /cloudspace/ produced no /cloudspace/__lock/* redirect target; cannot verify the lock page"
+          fi
+
+          echo "----"
+          if [ "$FAILS" -ne 0 ]; then
+            echo "::error::${FAILS} HTML/asset contract assertion(s) failed"
+            exit 1
+          fi
+          echo "all HTML/asset contracts passed"
+
+      - name: Assert body contracts (stamps, public 4-field schema, 401 envelope, asset document shape)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          smoke = Path(os.environ["SMOKE_DIR"])
+          expected_git = os.environ["EXPECTED_GIT_SHA"]
+          expected_private = os.environ["EXPECTED_PRIVATE_SHA"]
+          expected_built = os.environ.get("EXPECTED_BUILT_AT") or ""
+
+          fails = []
+
+          def fail(message):
+              fails.append(message)
+
+          def _json_type_name(value):
+              if value is None:
+                  return "null"
+              if isinstance(value, bool):
+                  return "boolean"
+              if isinstance(value, (int, float)):
+                  return "number"
+              if isinstance(value, str):
+                  return "string"
+              if isinstance(value, list):
+                  return "array"
+              if isinstance(value, dict):
+                  return "object"
+              return type(value).__name__
+
+          def load(name, require_object=True):
+              # 所有探针都期望 JSON 对象：null / 数组 / 标量必须在这里就判失败并计入 fails；
+              # 否则调用方的 `elif value is not None` 会把 JSON null 当成“没数据”静默放过。
+              path = smoke / f"{name}.body"
+              if not path.exists():
+                  fail(f"{name}: response body missing (probe did not run)")
+                  return None
+              text = path.read_text(encoding="utf-8", errors="replace")
+              try:
+                  payload = json.loads(text)
+              except Exception as exc:
+                  fail(f"{name}: body is not JSON ({exc}); first 120 bytes: {text[:120]!r}")
+                  return None
+              if require_object and not isinstance(payload, dict):
+                  fail(
+                      f"{name}: body is JSON {_json_type_name(payload)} but an object is required; "
+                      f"first 120 bytes: {text[:120]!r}"
+                  )
+                  return None
+              return payload
+
+          def assert_asset_document(name, label):
+              # 只判定「响应体开头是否是一个 HTML 文档」（允许可选 BOM/空白/HTML 注释开头）。
+              # 真 JS/CSS 里出现 <!doctype html、<html 这类字符串（例如沙箱邮件 HTML 模板）
+              # 是正常内容，不能用全文子串搜索拒绝；MIME 由 bash 步骤单独断言。
+              path_file = smoke / f"{name}.path"
+              if not path_file.exists() or not path_file.read_text(encoding="utf-8", errors="replace").strip():
+                  return  # 资产路径没从页面里取到：bash 步骤已报错，不重复计错
+              path = smoke / f"{name}.body"
+              if not path.exists():
+                  fail(f"{label}: response body missing")
+                  return
+              raw = path.read_bytes()
+              if len(raw) < 512:
+                  fail(f"{label}: only {len(raw)} bytes — not a real build artifact")
+                  return
+              # BOM 在字节层剔除（避免源码里出现不可见字符），再只剥离开头空白。
+              data = raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
+              text = data.decode("utf-8", "replace").lstrip(" \t\r\n")
+              while text.startswith("<!--"):
+                  end = text.find("-->")
+                  if end < 0:
+                      text = ""
+                      break
+                  text = text[end + 3:].lstrip()
+              if text[:64].lower().startswith(("<!doctype", "<html")):
+                  fail(f"{label}: body begins as an HTML document ({text[:64]!r}) — asset path fell back to a page")
+              else:
+                  print(f"PASS  {label}: {len(raw)} bytes, body does not begin as an HTML document")
+
+          assert_asset_document("root_asset", "GET /entry JS asset")
+          assert_asset_document("email_js", "GET /clawemail JS asset")
+          assert_asset_document("email_css", "GET /clawemail CSS asset")
+
+          # ---- /health : 版本戳逐字段相等 ----
+          health = load("health")
+          if isinstance(health, dict):
+              if health.get("status") != "ok":
+                  fail(f"/health status {health.get('status')!r} != 'ok'")
+              build = health.get("build")
+              if not isinstance(build, dict):
+                  fail(f"/health build is not an object: {build!r}")
+              else:
+                  print("health.build =", json.dumps(build, sort_keys=True))
+                  if build.get("gitSha") != expected_git:
+                      fail(f"/health build.gitSha {build.get('gitSha')!r} != expected {expected_git!r}")
+                  if build.get("icloudHmeSha") != expected_private:
+                      fail(f"/health build.icloudHmeSha {build.get('icloudHmeSha')!r} != expected {expected_private!r}")
+                  if build.get("gitShortSha") != expected_git[:7]:
+                      fail(f"/health build.gitShortSha {build.get('gitShortSha')!r} != {expected_git[:7]!r}")
+                  if build.get("icloudHmeShortSha") != expected_private[:7]:
+                      fail(f"/health build.icloudHmeShortSha {build.get('icloudHmeShortSha')!r} != {expected_private[:7]!r}")
+                  built = build.get("builtAt")
+                  if expected_built:
+                      if built != expected_built:
+                          fail(f"/health build.builtAt {built!r} != expected {expected_built!r}")
+                  elif not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", str(built)):
+                      fail(f"/health build.builtAt {built!r} is not a UTC Z stamp")
+
+          # ---- /clawemail/ext/open_api/settings : 公开 4 字段 schema 精确相等 ----
+          ext = load("ext")
+          exact_keys = {"domains", "prefix", "needAuth", "enableSendMail"}
+          if isinstance(ext, dict):
+              keys = set(ext)
+              if keys != exact_keys:
+                  fail(f"ext settings keys {sorted(keys)} != {sorted(exact_keys)} (public 4-field contract)")
+              domains = ext.get("domains")
+              if not isinstance(domains, list) or not all(isinstance(item, str) for item in domains):
+                  fail(f"ext settings domains must be a string array, got {domains!r}")
+              if ext.get("prefix") != "":
+                  fail(f"ext settings prefix {ext.get('prefix')!r} != ''")
+              if ext.get("needAuth") is not False:
+                  fail(f"ext settings needAuth must be false in this profile (no ext site password), got {ext.get('needAuth')!r}")
+              if ext.get("enableSendMail") is not True:
+                  fail(f"ext settings enableSendMail must be true, got {ext.get('enableSendMail')!r}")
+              print("ext settings =", json.dumps(ext, sort_keys=True))
+
+          # ---- /clawemail/api/* : 未授权 401 信封 + 授权 200 形状（正负对照）----
+          unauth = load("api_unauth")
+          if isinstance(unauth, dict):
+              if unauth != {"error": "unauthorized"}:
+                  fail(f"unauth /clawemail/api/mailboxes body {unauth!r} != {{'error': 'unauthorized'}}")
+          authed = load("api_auth")
+          if isinstance(authed, dict):
+              if not isinstance(authed.get("items"), list):
+                  fail(f"authed /clawemail/api/mailboxes has no 'items' array: {authed!r}")
+              else:
+                  print(f"authed /clawemail/api/mailboxes items = {len(authed['items'])}")
+
+          # ---- /cloudspace/__cloudspace/health : 网关 JSON schema（真实字段，不是状态码打印）----
+          gateway = load("cs_health")
+          if isinstance(gateway, dict):
+              if gateway.get("productName") != "CloudSpace":
+                  fail(f"cloudspace health productName {gateway.get('productName')!r} != 'CloudSpace'")
+              gw = gateway.get("gateway")
+              if not isinstance(gw, dict):
+                  fail(f"cloudspace health gateway is not an object: {gw!r}")
+              else:
+                  if gw.get("ok") is not True:
+                      fail(f"cloudspace health gateway.ok {gw.get('ok')!r} is not true")
+                  if gw.get("accessModel") != "one-password-same-origin":
+                      fail(f"cloudspace health gateway.accessModel {gw.get('accessModel')!r} != 'one-password-same-origin'")
+              access = gateway.get("access")
+              if not isinstance(access, dict):
+                  fail(f"cloudspace health access is not an object: {access!r}")
+              elif access.get("enabled") is not True:
+                  fail(f"cloudspace health access.enabled {access.get('enabled')!r} is not true")
+              print("cloudspace health top-level ok =", gateway.get("ok"), "(upstream core/http-meta diagnostic, not gated here)")
+
+          print("----")
+          if fails:
+              for message in fails:
+                  print(f"::error::{message}")
+              print(f"{len(fails)} body contract assertion(s) failed")
+              sys.exit(1)
+          print("all body contracts passed (/health stamps, ext 4-field schema, 401 envelope + auth control, cloudspace gateway schema, asset document shape)")
+          PY
 
       - name: Container logs (always)
         if: always()
-        run: docker logs claw 2>&1 | tail -80 || true
+        shell: bash
+        run: docker logs claw 2>&1 | tail -120 || true
+
+      - name: Write review evidence (nothing pushed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## Post-push smoke review (digest-pinned)"
+            echo
+            echo "| item | value |"
+            echo "| --- | --- |"
+            echo "| image (digest) | \`${IMAGE_REF}\` |"
+            echo "| image id (config digest) | \`${IMAGE_ID}\` |"
+            echo "| expected git sha | \`${EXPECTED_GIT_SHA}\` |"
+            echo "| expected private sha | \`${EXPECTED_PRIVATE_SHA}\` |"
+            echo "| expected built_at | \`${EXPECTED_BUILT_AT:-<format-only>}\` |"
+            echo "| run profile | MOUNT_MAIL=on, MOUNT_SUBSTORE=on, MOUNT_ICLOUD=off, cloud persistence off, dummy credentials only |"
+            echo "| verified | / ocean entry page, /health version stamps, /clawemail/ page + actual JS/CSS assets, ext open_api 4-field schema, unauth 401 + auth control, /cloudspace/ lock page + gateway schema |"
+            echo "| result | all content/status/schema assertions passed |"
+            echo "| pushed | **none** (this workflow never publishes) |"
+          } >> "$GITHUB_STEP_SUMMARY"

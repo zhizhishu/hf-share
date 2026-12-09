@@ -6,6 +6,10 @@
 .env.*
 **/.env
 **/.env.*
+# `.env*` beyond `.env.*`: .envrc / .env-local / .env.bak; both root and nested forms are needed
+# because .dockerignore has no gitignore-style basename matching.
+.env*
+**/.env*
 !.env.example
 !**/.env.example
 **/.dev.vars
@@ -19,6 +23,10 @@ archive
 archive/**
 .artifacts
 .artifacts/**
+# root `artifacts/` (no dot) is a separate directory from `.artifacts/`; keep both out of
+# the build context so a stray tool dump can never become an untracked build input.
+artifacts
+artifacts/**
 .scratch
 .scratch/**
 .pi-skill
@@ -69,6 +77,11 @@ config/runtime.json.tmp
 **/config/runtime.json.tmp
 components/clawemail/data
 components/clawemail/dist
+# every layer's `dist/` (root and nested forms; no basename matching in .dockerignore)
+dist
+dist/**
+**/dist
+**/dist/**
 components/clawemail/demo
 components/clawemail/design-demos
 Search-2api

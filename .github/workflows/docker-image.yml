@@ -1,5 +1,20 @@
-name: Publish Docker Image
+name: Docker image build (verify only, no publish)
 
+# ============================================================================
+# G0 / R3 短期策略：自动推包暂停（latest / sha-* / candidate tag / 无标签 manifest 全部不推）
+# ----------------------------------------------------------------------------
+# 本 workflow 只做「构建 + 产物身份校验」，不做发布：
+#   1. 不登录任何 registry：没有 docker/login-action、不读 GHCR 凭据、没有 packages 权限；
+#   2. 不推送：push=false（只在 runner 本地 load），GHCR 不会出现任何 tag 或 manifest；
+#   3. 不写仓库级共享缓存：没有 cache-to，也不再 restore 历史 gha 缓存 —— 之前
+#      `cache-to: type=gha,mode=max` 会把含私库源码树的中间阶段（Dockerfile 的
+#      icloud-web-builder / icloud-builder）导出到 repo 作用域的 Actions cache。
+# 运行期内容断言（真页面 / 版本戳 / 资产 JS·CSS / 出口 4 字段 schema / 未授权 401 /
+# CloudSpace 锁屏）属于「推后复核」smoke-test.yml 与 DE-BERO 候选验收矩阵，
+# 本 job 不重复实现，避免两套断言互相漂移。
+# 晋级到 GHCR 的前置（G3）：同一 OCI 物料在 DE-BERO 验完 → 保 digest 复制 → 回读 digest；
+# 未来的 publish job 只能消费同一物料，禁止二次 build。
+# ============================================================================
 on:
   push:
     branches:
@@ -13,55 +28,41 @@ on:
       - .dockerignore
       - .gitattributes
       - repos.lock
+      - images.lock.json
       - scripts/bump-lock.py
       - .github/workflows/docker-image.yml
   workflow_dispatch:
 
 concurrency:
-  group: publish-docker-image-${{ github.ref }}
+  group: verify-docker-image-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  publish:
+  verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
+      # .gitattributes 为空（仓内无 LFS 过滤器），不再请求 lfs:true，避免为一个无过滤器仓库
+      # 依赖 git-lfs 扩展；语义与 P2-2 对齐。
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          lfs: true
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,prefix=sha-
-
-      - name: Read external private build revisions
-        id: revisions
+      - name: Validate repos.lock and record images.lock.json state
+        id: locks
         shell: bash
         run: |
+          set -euo pipefail
           python3 - <<'PY'
+          import hashlib
+          import json
           import os
           import re
           from pathlib import Path
 
+          # repos.lock 契约（P1-1 之前保持）：只允许唯一的 ICLOUD_HME_SHA=<40 hex>。
           expected = {"ICLOUD_HME_SHA"}
           revisions = {}
           for line in Path("repos.lock").read_text(encoding="utf-8").splitlines():
@@ -69,14 +70,32 @@ jobs:
                   continue
               match = re.fullmatch(r"([A-Z_]+)=([0-9a-fA-F]{40})", line)
               if not match or match[1] not in expected or match[1] in revisions:
-                  raise SystemExit("Invalid or duplicate repos.lock entry")
-              revisions[match[1]] = match[2]
+                  raise SystemExit(
+                      "repos.lock: invalid or duplicate entry "
+                      "(expected exactly ICLOUD_HME_SHA=<40 hex>)"
+                  )
+              # 统一小写：lock 写大写 hex 时，镜像 ENV 与期望值（小写）比较会出假红。
+              revisions[match[1]] = match[2].lower()
           if set(revisions) != expected:
-              keys = ", ".join(sorted(expected))
-              raise SystemExit(f"repos.lock must contain exactly {len(expected)} revision key(s): {keys}")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              for key, value in revisions.items():
-                  print(f"{key}={value}", file=output)
+              raise SystemExit("repos.lock must contain exactly one revision key: ICLOUD_HME_SHA")
+
+          # images.lock.json（P1-1 契约）：存在时必须是 JSON 对象并记录内容 sha256；
+          # 缺失时只记录 absent，不伪称依赖已锁。
+          lock = Path("images.lock.json")
+          if lock.exists():
+              payload = json.loads(lock.read_text(encoding="utf-8"))
+              if not isinstance(payload, dict):
+                  raise SystemExit("images.lock.json: top-level JSON must be an object")
+              lock_state = "present"
+              lock_sha = hashlib.sha256(lock.read_bytes()).hexdigest()
+          else:
+              lock_state = "absent"
+              lock_sha = "none"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print(f"icloud_hme_sha={revisions['ICLOUD_HME_SHA']}", file=out)
+              print(f"images_lock_state={lock_state}", file=out)
+              print(f"images_lock_sha256={lock_sha}", file=out)
           PY
 
       - name: Record build timestamp
@@ -84,21 +103,130 @@ jobs:
         shell: bash
         run: printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push
+      # 私库源码只能经 BuildKit secret 拉取；缺失时 fail closed，不做「跳过私库」的降级构建。
+      # 只打印存在性，绝不打印值或长度。
+      - name: Assert private build credential is present (value never printed)
+        env:
+          ICLOUD_HME_PAT: ${{ secrets.ICLOUD_HME_PAT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ICLOUD_HME_PAT}" ]; then
+            echo "::error::secrets.ICLOUD_HME_PAT is empty: the pinned private engine source cannot be fetched (fail closed; no fallback build)."
+            exit 1
+          fi
+          echo "private build credential present (value not printed)"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # push=false + load=true：产物只存在于本次 runner；没有 registry 交互。
+      # 无 cache-from / cache-to：不读也不写仓库级共享缓存（私库中间层不进 Actions cache）。
+      - name: Build image (push=false, no shared cache export)
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          push: true
+          push: false
+          load: true
           platforms: linux/amd64
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: local/hf-share:verify-${{ github.sha }}
           build-args: |
-            ICLOUD_HME_SHA=${{ steps.revisions.outputs.ICLOUD_HME_SHA }}
+            ICLOUD_HME_SHA=${{ steps.locks.outputs.icloud_hme_sha }}
             APP_GIT_SHA=${{ github.sha }}
             APP_BUILT_AT=${{ steps.build_meta.outputs.built_at }}
-          # PAT 走 BuildKit secret（id=icloud_hme_pat），不进 build-args/provenance。
+          # PAT 只走 BuildKit secret（id=icloud_hme_pat），不进 build-args / 镜像 config / provenance。
           secrets: |
             "icloud_hme_pat=${{ secrets.ICLOUD_HME_PAT }}"
+
+      # 只校验静态产物身份：跑起来之后的内容断言在 smoke-test.yml（推后复核）与 DE-BERO 矩阵。
+      - name: Verify built image identity and stamps
+        env:
+          IMAGE_REF: local/hf-share:verify-${{ github.sha }}
+          EXPECTED_GIT_SHA: ${{ github.sha }}
+          EXPECTED_PRIVATE_SHA: ${{ steps.locks.outputs.icloud_hme_sha }}
+          EXPECTED_BUILT_AT: ${{ steps.build_meta.outputs.built_at }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker image inspect "$IMAGE_REF" > /tmp/hf-share-image.json
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          image = json.load(open("/tmp/hf-share-image.json", encoding="utf-8"))[0]
+          config = image.get("Config") or {}
+          env = {}
+          for entry in config.get("Env") or []:
+              key, _, value = entry.partition("=")
+              env[key] = value
+
+          expected_git = os.environ["EXPECTED_GIT_SHA"].lower()
+          expected_private = os.environ["EXPECTED_PRIVATE_SHA"].lower()
+          expected_built = os.environ["EXPECTED_BUILT_AT"]
+
+          errors = []
+          def want(name, value):
+              if env.get(name) != value:
+                  errors.append(f"image config {name}={env.get(name)!r} != expected {value!r}")
+
+          want("APP_GIT_SHA", expected_git)
+          want("ICLOUD_HME_SHA", expected_private)
+          want("APP_BUILT_AT", expected_built)
+          if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", env.get("APP_BUILT_AT", "")):
+              errors.append("image config APP_BUILT_AT is not a UTC Z timestamp")
+
+          cmd = config.get("Cmd") or []
+          if cmd != ["sh", "/app/deploy/hf-allinone/start.sh"]:
+              errors.append(
+                  f"image CMD drifted: {cmd!r} (PID1 contract is ['sh', '/app/deploy/hf-allinone/start.sh'])"
+              )
+          ports = config.get("ExposedPorts") or {}
+          if "3000/tcp" not in ports:
+              errors.append(f"image ExposedPorts drifted: {sorted(ports)} (expected 3000/tcp)")
+
+          print("image id (config digest):", image.get("Id"))
+          print("image size bytes        :", image.get("Size"))
+          for key in ("APP_GIT_SHA", "ICLOUD_HME_SHA", "APP_BUILT_AT"):
+              print(f"image env {key:<16}= {env.get(key)}")
+          print("image CMD               :", cmd)
+
+          if errors:
+              for error in errors:
+                  print(f"::error::{error}")
+              sys.exit(1)
+          print("image identity stamps match the requested (git sha, private sha, built_at)")
+          PY
+          {
+            echo "IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$IMAGE_REF")"
+            echo "IMAGE_SIZE_MB=$(( $(docker image inspect --format '{{.Size}}' "$IMAGE_REF") / 1024 / 1024 ))"
+          } >> "$GITHUB_ENV"
+
+      - name: Write build evidence (nothing pushed)
+        env:
+          PRIVATE_SHA: ${{ steps.locks.outputs.icloud_hme_sha }}
+          BUILT_AT: ${{ steps.build_meta.outputs.built_at }}
+          IMAGES_LOCK_STATE: ${{ steps.locks.outputs.images_lock_state }}
+          IMAGES_LOCK_SHA256: ${{ steps.locks.outputs.images_lock_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## Docker build evidence (verify only — nothing pushed)"
+            echo
+            echo "| item | value |"
+            echo "| --- | --- |"
+            echo "| git sha (APP_GIT_SHA) | \`${GITHUB_SHA}\` |"
+            echo "| private sha (ICLOUD_HME_SHA, repos.lock) | \`${PRIVATE_SHA}\` |"
+            echo "| built_at (APP_BUILT_AT) | \`${BUILT_AT}\` |"
+            echo "| local image id (config digest) | \`${IMAGE_ID}\` |"
+            echo "| image size | ${IMAGE_SIZE_MB} MiB |"
+            echo "| images.lock.json | ${IMAGES_LOCK_STATE} (sha256 ${IMAGES_LOCK_SHA256}) |"
+            echo "| registry login | none (no login-action, no GHCR credential) |"
+            echo "| pushed tags / manifests | **none** (R3 短期暂停自动推包) |"
+            echo
+            echo "Manifest/index digest is only produced at publish time (G3). This job deliberately yields no registry digest."
+            echo "Runtime content assertions are owned by \`smoke-test.yml\` (post-push review, digest-pinned) and the DE-BERO candidate matrix."
+          } >> "$GITHUB_STEP_SUMMARY"

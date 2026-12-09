@@ -9,6 +9,8 @@ config/runtime.json.tmp
 **/config/runtime.json
 **/config/runtime.json.tmp
 components/clawemail/dist/
+# `dist/` at ANY layer (no leading slash = every depth); clawemail's line above is kept for history.
+dist/
 components/clawemail/data/
 Search-2api/
 __pycache__/
@@ -20,7 +22,12 @@ __pycache__/
 .env.*
 **/.env
 **/.env.*
+# `.env*` (not only `.env.*`): also catches .envrc / .env-local / .env.bak at any depth.
+.env*
 !.env.example
+# The two `!` lines above stay AFTER `.env*` on purpose: the three tracked templates
+# (.env.example, components/clawemail/.env.example, components/fusionsearch-mcp/.env.example)
+# must remain addable while every other .env* spelling is ignored.
 !**/.env.example
 **/.dev.vars
 **/.secrets/
@@ -31,6 +38,9 @@ LOCAL_ACCESS_PASSWORD.txt
 /reference/
 /archive/
 /.artifacts/
+# 根 `artifacts/`(无点) ≠ `.artifacts/`(工兵产物)：前者是容易被工具写进来的空目录，
+# 按同一“可丢弃区”处理，避免未跟踪垃圾混进提交/构建上下文。两者都不进 git。
+/artifacts/
 /.scratch/
 /.pi-skill/
 /.serena/
