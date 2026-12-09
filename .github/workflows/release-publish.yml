@@ -1,0 +1,384 @@
+name: Release publish (R2 build -> R3 accept -> R4 GHCR preserve-digests)
+
+# ============================================================================
+# Manual release promotion workflow ONLY (workflow_dispatch; NEVER runs on push).
+# Follows docs/release.md hard rules:
+#   1. Single buildx build -> oci-archive (zero second build, zero shared cache).
+#   2. Local registry:2 roundtrip verifies index/manifest/config digest identity.
+#   3. Full R3 runtime acceptance on that exact OCI artifact before GHCR sees anything.
+#   4. Only after R3 passes 100%, skopeo copies the same oci-archive to GHCR
+#      with --all --preserve-digests and verifies remote I/M/C byte-for-byte.
+# ============================================================================
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_promote:
+        description: "Type PROMOTE to run R2->R3->R4 and copy verified OCI artifact to GHCR"
+        required: true
+        type: string
+        default: ""
+
+concurrency:
+  group: release-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Guard manual promotion intent and branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event.inputs.confirm_promote }}" != "PROMOTE" ]; then
+            echo "::error::confirm_promote must be exactly PROMOTE"
+            exit 1
+          fi
+          if [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            echo "::error::release publish is restricted to refs/heads/main (got ${{ github.ref }})"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate repos.lock and images.lock.json
+        id: locks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/bump-lock.py --check --lock-only
+          python3 - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+
+          revisions = {}
+          for line in Path("repos.lock").read_text(encoding="utf-8").splitlines():
+              if not line.strip() or line.lstrip().startswith("#"):
+                  continue
+              m = re.fullmatch(r"([A-Z_]+)=([0-9a-f]{40})", line)
+              if not m or m[1] != "ICLOUD_HME_SHA" or m[1] in revisions:
+                  raise SystemExit("repos.lock must contain exactly ICLOUD_HME_SHA=<40 lowercase hex>")
+              revisions[m[1]] = m[2]
+          if set(revisions) != {"ICLOUD_HME_SHA"}:
+              raise SystemExit("repos.lock missing ICLOUD_HME_SHA")
+
+          lock = Path("images.lock.json")
+          if not lock.is_file():
+              raise SystemExit("images.lock.json missing")
+          json.loads(lock.read_text(encoding="utf-8"))
+          lock_sha = hashlib.sha256(lock.read_bytes()).hexdigest()
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print(f"icloud_hme_sha={revisions['ICLOUD_HME_SHA']}", file=out)
+              print(f"images_lock_sha256={lock_sha}", file=out)
+          PY
+
+      - name: Record R2 build timestamp and assert PAT presence
+        id: meta
+        env:
+          ICLOUD_HME_PAT: ${{ secrets.ICLOUD_HME_PAT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ICLOUD_HME_PAT}" ]; then
+            echo "::error::secrets.ICLOUD_HME_PAT is empty"
+            exit 1
+          fi
+          printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          printf 'short_sha=%s\n' "${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "private build credential present (value not printed)"
+
+      - name: Install skopeo
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq skopeo
+          skopeo --version
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: R2 Single OCI build (push=false, no shared cache)
+        id: r2
+        env:
+          ICLOUD_HME_PAT: ${{ secrets.ICLOUD_HME_PAT }}
+          G: ${{ github.sha }}
+          P: ${{ steps.locks.outputs.icloud_hme_sha }}
+          T: ${{ steps.meta.outputs.built_at }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OCI=/tmp/hf-share.oci.tar
+          META=/tmp/hf-share.meta.json
+          docker buildx build -f Dockerfile --platform linux/amd64 \
+            --build-arg "APP_GIT_SHA=$G" \
+            --build-arg "ICLOUD_HME_SHA=$P" \
+            --build-arg "APP_BUILT_AT=$T" \
+            --secret type=env,id=icloud_hme_pat,env=ICLOUD_HME_PAT \
+            --metadata-file "$META" \
+            --output "type=oci,dest=$OCI" \
+            .
+
+          OCI_TAR_SHA=$(sha256sum "$OCI" | awk '{print $1}')
+          raw_digest() { skopeo inspect --raw "$1" | sha256sum | awk '{print "sha256:" $1}'; }
+          SRC="oci-archive:$OCI"
+          I=$(raw_digest "$SRC")
+          META_DIGEST=$(jq -er '."containerimage.digest"' "$META")
+          test "$I" = "$META_DIGEST"
+
+          MEDIA_TYPE=$(skopeo inspect --raw "$SRC" | jq -r '.mediaType // ""')
+          if skopeo inspect --raw "$SRC" | jq -e '.manifests' >/dev/null 2>&1; then
+            M=$(skopeo inspect --raw "$SRC" | jq -er '[.manifests[] | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest] | if length==1 then .[0] else error("expected one linux/amd64 manifest") end')
+          else
+            M="$I"
+          fi
+          C=$(tar -xOf "$OCI" "blobs/sha256/${M#sha256:}" | jq -er '.config.digest')
+
+          printf 'R2_INDEX_DIGEST=%s\nR2_AMD64_MANIFEST=%s\nR2_CONFIG_DIGEST=%s\nR2_OCI_TAR_SHA256=%s\nR2_MEDIA_TYPE=%s\n' \
+            "$I" "$M" "$C" "$OCI_TAR_SHA" "$MEDIA_TYPE"
+          {
+            echo "index_digest=$I"
+            echo "manifest_digest=$M"
+            echo "config_digest=$C"
+            echo "oci_tar_sha256=$OCI_TAR_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: R3 Local registry roundtrip and same-artifact acceptance matrix
+        env:
+          G: ${{ github.sha }}
+          P: ${{ steps.locks.outputs.icloud_hme_sha }}
+          T: ${{ steps.meta.outputs.built_at }}
+          LOCK_SHA: ${{ steps.locks.outputs.images_lock_sha256 }}
+          I: ${{ steps.r2.outputs.index_digest }}
+          M: ${{ steps.r2.outputs.manifest_digest }}
+          C: ${{ steps.r2.outputs.config_digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OCI=/tmp/hf-share.oci.tar
+          RT=/tmp/hf-share-rt.oci.tar
+          LOCAL_REPO=127.0.0.1:5000/hf-share
+          raw_digest() { skopeo inspect --raw "$@" | sha256sum | awk '{print "sha256:" $1}'; }
+
+          cleanup() {
+            docker rm -f r3-app r3-failclosed r3-reg >/dev/null 2>&1 || true
+            rm -f "$RT"
+          }
+          trap cleanup EXIT
+
+          echo "=== R3.1 Start local ephemeral registry:2 ==="
+          docker run -d --name r3-reg -p 127.0.0.1:5000:5000 registry:2
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+
+          echo "=== R3.2 OCI roundtrip preserve-digests proof ==="
+          skopeo copy --all --preserve-digests --dest-tls-verify=false "oci-archive:$OCI" "docker://$LOCAL_REPO:r3"
+          test "$(raw_digest --tls-verify=false "docker://$LOCAL_REPO:r3")" = "$I"
+          skopeo copy --all --preserve-digests --src-tls-verify=false "docker://$LOCAL_REPO@$I" "oci-archive:$RT"
+          test "$(raw_digest "oci-archive:$RT")" = "$I"
+          if skopeo inspect --raw "oci-archive:$RT" | jq -e '.manifests' >/dev/null 2>&1; then
+            RT_M=$(skopeo inspect --raw "oci-archive:$RT" | jq -er '[.manifests[] | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest] | if length==1 then .[0] else error("expected one linux/amd64 manifest") end')
+          else
+            RT_M="$I"
+          fi
+          test "$RT_M" = "$M"
+          RT_C=$(tar -xOf "$RT" "blobs/sha256/${M#sha256:}" | jq -er '.config.digest')
+          test "$RT_C" = "$C"
+          echo "R3_ROUNDTRIP_PASS=true (I=$I M=$M C=$C)"
+
+          echo "=== R3.3 Pull exact digest and verify image config digest ==="
+          docker pull --platform linux/amd64 "$LOCAL_REPO@$I"
+          PULLED_C=$(docker image inspect --format '{{.Id}}' "$LOCAL_REPO@$I")
+          test "$PULLED_C" = "$C"
+
+          echo "=== R3.4 Fail-closed preflight check (missing ADMIN_PASSWORD -> exit 78) ==="
+          set +e
+          docker run --rm --name r3-failclosed \
+            -e MOUNT_MAIL=on -e MOUNT_ICLOUD=off -e MOUNT_SUBSTORE=off \
+            -e ADMIN_TOKEN="r3-admin-token-$(openssl rand -hex 8)" \
+            -e SITE_GATE_PASSWORD="r3-site-pass-$(openssl rand -hex 8)" \
+            "$LOCAL_REPO@$I" >/tmp/r3-fc.log 2>&1
+          FC_RC=$?
+          set -e
+          echo "fail-closed exit code=$FC_RC"
+          test "$FC_RC" -eq 78
+
+          echo "=== R3.5 Start full acceptance container from exact digest ==="
+          ADMIN_TOK="r3-admin-$(openssl rand -hex 12)"
+          SITE_PW="r3-site-$(openssl rand -hex 12)"
+          MAIL_PW="r3-mail-$(openssl rand -hex 12)"
+          CS_PW="r3-cs-$(openssl rand -hex 12)"
+
+          docker run -d --name r3-app -p 127.0.0.1:13000:3000 \
+            -e PORT=3000 \
+            -e MOUNT_MAIL=on \
+            -e MOUNT_ICLOUD=off \
+            -e MOUNT_SUBSTORE=on \
+            -e ADMIN_TOKEN="$ADMIN_TOK" \
+            -e SITE_GATE_PASSWORD="$SITE_PW" \
+            -e ADMIN_PASSWORD="$MAIL_PW" \
+            -e ACCESS_LOCK_INITIAL_PASSWORD="$CS_PW" \
+            -e SUPABASE_BACKUP_ENABLED=false \
+            "$LOCAL_REPO@$I"
+
+          CTR_IMG=$(docker inspect -f '{{.Image}}' r3-app)
+          test "$CTR_IMG" = "$C"
+
+          echo "=== R3.6 Wait for /health and /readyz ==="
+          READY=0
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:13000/readyz >/tmp/r3-readyz.json 2>/dev/null; then
+              if jq -e '.ok == true' /tmp/r3-readyz.json >/dev/null 2>&1; then
+                READY=1
+                break
+              fi
+            fi
+            sleep 2
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::R3 container did not become ready"
+            docker logs r3-app | tail -n 120 || true
+            exit 1
+          fi
+
+          curl -fsS http://127.0.0.1:13000/health >/tmp/r3-health.json
+          cat /tmp/r3-health.json
+          cat /tmp/r3-readyz.json
+
+          jq -e --arg g "$G" --arg p "$P" --arg t "$T" '
+            .status == "ok" and
+            .build.gitSha == $g and
+            .build.icloudHmeSha == $p and
+            .build.builtAt == $t
+          ' /tmp/r3-health.json
+
+          echo "=== R3.7 Verify images.lock.sha256 and better-sqlite3 file DB ABI inside container ==="
+          CTR_LOCK_SHA=$(docker exec r3-app cat /app/build-meta/images.lock.sha256 | awk '{print $1}')
+          test "$CTR_LOCK_SHA" = "$LOCK_SHA"
+
+          docker exec r3-app node -e '
+            const Database = require("/app/mail/node_modules/better-sqlite3");
+            const fs = require("fs");
+            const p = "/tmp/r3-abi-smoke.sqlite";
+            try { fs.unlinkSync(p); } catch {}
+            const db = new Database(p);
+            db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+            const info = db.prepare("INSERT INTO t (v) VALUES (?)").run("ok");
+            const row = db.prepare("SELECT v FROM t WHERE id = ?").get(info.lastInsertRowid);
+            db.close();
+            fs.unlinkSync(p);
+            if (!row || row.v !== "ok") process.exit(1);
+            console.log("BETTER_SQLITE3_FILE_DB_OK", process.versions.modules);
+          '
+
+          echo "=== R3.8 Verify entry page, /clawemail UI assets, /ext contract, /api auth & panel state, /cloudspace lock ==="
+          ENTRY_CODE=$(curl -sS -o /tmp/r3-entry.html -w '%{http_code}' -H 'Accept: text/html' http://127.0.0.1:13000/)
+          test "$ENTRY_CODE" -eq 200
+          grep -q '/entry/' /tmp/r3-entry.html
+
+          MAIL_CODE=$(curl -sS -o /tmp/r3-mail.html -w '%{http_code}' http://127.0.0.1:13000/clawemail/)
+          test "$MAIL_CODE" -eq 200
+          JS_ASSET=$(grep -oE '/clawemail/assets/[^"]+\.js' /tmp/r3-mail.html | head -n 1)
+          CSS_ASSET=$(grep -oE '/clawemail/assets/[^"]+\.css' /tmp/r3-mail.html | head -n 1)
+          test -n "$JS_ASSET" && test -n "$CSS_ASSET"
+          JS_CT=$(curl -fsS -o /dev/null -w '%{content_type}' "http://127.0.0.1:13000$JS_ASSET")
+          CSS_CT=$(curl -fsS -o /dev/null -w '%{content_type}' "http://127.0.0.1:13000$CSS_ASSET")
+          echo "JS=$JS_ASSET ($JS_CT) CSS=$CSS_ASSET ($CSS_CT)"
+          echo "$JS_CT" | grep -qiE 'javascript|ecmascript'
+          echo "$CSS_CT" | grep -qi 'text/css'
+
+          curl -fsS http://127.0.0.1:13000/clawemail/ext/open_api/settings >/tmp/r3-ext.json
+          jq -e '(keys | sort) == ["domains","enableSendMail","needAuth","prefix"] and (.domains | type == "array") and .prefix == "" and (.needAuth | type == "boolean") and .enableSendMail == true' /tmp/r3-ext.json
+
+          UNAUTH_CODE=$(curl -sS -o /tmp/r3-unauth.json -w '%{http_code}' http://127.0.0.1:13000/clawemail/api/mailboxes)
+          test "$UNAUTH_CODE" -eq 401
+          AUTH_CODE=$(curl -sS -o /tmp/r3-auth.json -w '%{http_code}' -H "x-admin-password: $MAIL_PW" http://127.0.0.1:13000/clawemail/api/mailboxes)
+          test "$AUTH_CODE" -eq 200
+          jq -e '.items | type == "array"' /tmp/r3-auth.json
+
+          STATES_CODE=$(curl -sS -o /tmp/r3-states.json -w '%{http_code}' -H "x-admin-password: $MAIL_PW" http://127.0.0.1:13000/clawemail/api/mail-states)
+          test "$STATES_CODE" -eq 200
+          DRAFTS_CODE=$(curl -sS -o /tmp/r3-drafts.json -w '%{http_code}' -H "x-admin-password: $MAIL_PW" http://127.0.0.1:13000/clawemail/api/drafts)
+          test "$DRAFTS_CODE" -eq 200
+
+          CS_CODE=$(curl -sS -o /dev/null -D /tmp/r3-cs.hdr -w '%{http_code}' http://127.0.0.1:13000/cloudspace/)
+          test "$CS_CODE" -eq 303
+          grep -qi '^location: .*/cloudspace/__lock/login' /tmp/r3-cs.hdr
+
+          echo "=== R3.9 Graceful SIGTERM shutdown ==="
+          docker stop -t 15 r3-app
+          echo "R3_ALL_ACCEPTANCE_GATES_PASSED=true"
+
+      - name: R4 Preserve-digests copy to GHCR and remote read-back verification
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          RUN_ID: ${{ github.run_id }}
+          G: ${{ github.sha }}
+          P: ${{ steps.locks.outputs.icloud_hme_sha }}
+          T: ${{ steps.meta.outputs.built_at }}
+          LOCK_SHA: ${{ steps.locks.outputs.images_lock_sha256 }}
+          I: ${{ steps.r2.outputs.index_digest }}
+          M: ${{ steps.r2.outputs.manifest_digest }}
+          C: ${{ steps.r2.outputs.config_digest }}
+          OCI_TAR_SHA: ${{ steps.r2.outputs.oci_tar_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OCI=/tmp/hf-share.oci.tar
+          GH="ghcr.io/zhizhishu/hf-share"
+          TAG="r4-${SHORT_SHA}-${RUN_ID}"
+          raw_digest() { skopeo inspect --raw --creds "${GHCR_USER}:${GHCR_TOKEN}" "$1" | sha256sum | awk '{print "sha256:" $1}'; }
+
+          skopeo copy --all --preserve-digests \
+            --dest-creds "${GHCR_USER}:${GHCR_TOKEN}" \
+            "oci-archive:$OCI" \
+            "docker://${GH}:${TAG}"
+
+          REMOTE_I=$(raw_digest "docker://${GH}:${TAG}")
+          test "$REMOTE_I" = "$I"
+
+          if skopeo inspect --raw --creds "${GHCR_USER}:${GHCR_TOKEN}" "docker://${GH}@${I}" | jq -e '.manifests' >/dev/null 2>&1; then
+            REMOTE_M=$(skopeo inspect --raw --creds "${GHCR_USER}:${GHCR_TOKEN}" "docker://${GH}@${I}" | jq -er '[.manifests[] | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest] | if length==1 then .[0] else error("expected one linux/amd64 manifest") end')
+          else
+            REMOTE_M="$REMOTE_I"
+          fi
+          test "$REMOTE_M" = "$M"
+          REMOTE_C=$(skopeo inspect --raw --creds "${GHCR_USER}:${GHCR_TOKEN}" "docker://${GH}@${M}" | jq -er '.config.digest')
+          test "$REMOTE_C" = "$C"
+
+          echo "R4_PROMOTED_TAG=${GH}:${TAG}"
+          echo "R4_VERIFIED_INDEX_DIGEST=${I}"
+          echo "R4_VERIFIED_AMD64_MANIFEST=${M}"
+          echo "R4_VERIFIED_CONFIG_DIGEST=${C}"
+          echo "R4_APP_GIT_SHA=${G}"
+          echo "R4_ICLOUD_HME_SHA=${P}"
+          echo "R4_APP_BUILT_AT=${T}"
+          echo "R4_IMAGES_LOCK_SHA256=${LOCK_SHA}"
+
+          {
+            echo "## Release promotion complete (R2 -> R3 -> R4)"
+            echo
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| gitSha (\`APP_GIT_SHA\`) | \`${G}\` |"
+            echo "| privateSha (\`ICLOUD_HME_SHA\`) | \`${P}\` |"
+            echo "| builtAt (\`APP_BUILT_AT\`) | \`${T}\` |"
+            echo "| indexDigest | \`${I}\` |"
+            echo "| amd64ManifestDigest | \`${M}\` |"
+            echo "| configDigest | \`${C}\` |"
+            echo "| images.lock.sha256 | \`${LOCK_SHA}\` |"
+            echo "| ociArchiveSha256 | \`${OCI_TAR_SHA}\` |"
+            echo "| transportTag | \`${GH}:${TAG}\` |"
+            echo "| HF Dockerfile FROM | \`FROM ${GH}@${I}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
