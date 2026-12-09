@@ -185,7 +185,10 @@ const SCRIPT_RULES = [
   { find: "const NAME = `script-hub`", repl: "const NAME = `" + SCRIPT_CODENAME + "`", what: "app NAME (console/log)" },
   // ---- package metadata (washed post-install; node_modules already resolved) ----
   { find: '"name": "script-hub"', repl: '"name": "' + SCRIPT_CODENAME + '"', what: "package.json name" },
-  { find: '"script-hub": "file:"', repl: '"' + SCRIPT_CODENAME + '": "file:"', what: "package.json self-dep" },
+  // optional: upstream may drop this dev self-dep entirely (pnpm workspace-era leftover). Absent is
+  // therefore not drift IF the tree is otherwise fully washed (residual host 'script.hub' === 0), see
+  // the drift loop below. Present => rewritten exactly as before.
+  { find: '"script-hub": "file:"', repl: '"' + SCRIPT_CODENAME + '": "file:"', what: "package.json self-dep", optional: true },
   // ---- upstream repo identity in DISPLAY links + favicon (functional /scripts/ raw URLs are NOT touched) ----
   { find: "https://github.com/Script-Hub-Org/Script-Hub", repl: "https://github.com/zhizhishu/cloudspace", what: "github display links + wiki" },
   { find: "raw.githubusercontent.com/Script-Hub-Org/Script-Hub/main/assets", repl: "raw.githubusercontent.com/zhizhishu/cloudspace/main/assets", what: "favicon asset URLs" },
@@ -254,10 +257,20 @@ function rebrandScripthub(dir) {
     .filter(f => !SCRIPT_SKIP_DIR.test(f) && SCRIPT_TEXT_EXT.has(path.extname(f).toLowerCase()))
     .map(f => fs.readFileSync(f, "utf8"))
     .join("\n");
+  // residual transparency — computed BEFORE the drift verdict so an `optional` rule can
+  // condition its tolerance on it rather than on a blanket "absent is fine".
+  const residualName = countOccurrences(allText, "script-hub") + countOccurrences(allText, "Script Hub") + countOccurrences(allText, "ScriptHub");
+  const residualHost = countOccurrences(allText, "script.hub");
   for (const rule of SCRIPT_RULES) {
     if (ruleTotals.get(rule.what) === 0 && countOccurrences(allText, rule.repl) === 0) {
-      drift.push(rule.what + "  (anchor: " + rule.find + ")");
-      console.log("  [DRIFT] " + rule.what + ": anchor NOT FOUND and not already rebranded");
+      if (rule.optional === true && residualHost === 0) {
+        // optional anchor + the internal magic host is gone: the tree is provably washed by
+        // the other (still hard-asserted) rules, so a removed upstream self-dep is not FATAL.
+        console.log("  [optional] " + rule.what + ": anchor absent upstream and residual host 'script.hub'=0 -> tolerated (not FATAL)");
+      } else {
+        drift.push(rule.what + "  (anchor: " + rule.find + ")");
+        console.log("  [DRIFT] " + rule.what + ": anchor NOT FOUND and not already rebranded");
+      }
     } else {
       console.log("  [ok]   " + rule.what + ": " + ruleTotals.get(rule.what) + " replaced");
     }
@@ -276,9 +289,6 @@ function rebrandScripthub(dir) {
   }
   // assert required runtime files survived
   const missing = SCRIPT_REQUIRED.filter(n => !fs.existsSync(path.join(dir, n)));
-  // residual transparency
-  const residualName = countOccurrences(allText, "script-hub") + countOccurrences(allText, "Script Hub") + countOccurrences(allText, "ScriptHub");
-  const residualHost = countOccurrences(allText, "script.hub");
   console.log("  scripthub: touched " + touched + " files; residual name-forms=" + residualName + " (functional remote /scripts/ URLs), residual host 'script.hub'=" + residualHost);
   return { drift, missing };
 }
