@@ -1,5 +1,16 @@
-import { db } from "./db";
-import { pullAll, resumeSync, suspendSync, supabaseConfigured } from "./supabase-sync";
+import { db, mergePanelRows } from "./db";
+import {
+  clearPanelDegraded,
+  markPanelDegraded,
+  pullAll,
+  pullPanelTable,
+  pushPanelRows,
+  resumeSync,
+  suspendSync,
+  supabaseConfigured,
+  type PanelRow,
+  type PanelTable
+} from "./supabase-sync";
 
 function nz<T>(v: T | undefined | null): T | null {
   return v == null ? null : v;
@@ -58,10 +69,9 @@ function normalizeAttachment(a: Record<string, unknown>) {
   };
 }
 
-// 启动时从 Supabase 拉回全部数据灌入本地 SQLite（保留主键 id；期间挂起推送防回环）。
-export async function hydrateFromSupabase(): Promise<void> {
-  if (!supabaseConfigured()) return;
-
+// 启动时从 Supabase 拉回旧四表灌入本地 SQLite（保留主键 id；期间挂起推送防回环）。
+// 旧流程的 early return 只结束本函数，不影响随后对两张新表的恢复。
+async function hydrateLegacyTables(): Promise<void> {
   let snapshot;
   try {
     snapshot = await pullAll();
@@ -119,4 +129,50 @@ export async function hydrateFromSupabase(): Promise<void> {
   } finally {
     resumeSync();
   }
+}
+
+// 两张新表各自恢复，互不共用事务、互不拖累；外层每表独立墙钟期限。
+const PANEL_RESTORE_BUDGET_MS = 8000;
+const PANEL_TABLES: PanelTable[] = ["mail_states", "mail_drafts"];
+
+async function restorePanelTable(table: PanelTable): Promise<void> {
+  const pulled = await pullPanelTable(table, PANEL_RESTORE_BUDGET_MS);
+  if (!pulled.ok) {
+    // 未配置/缺表/无权限/网络/超时/坏响应：只降级该表为 local_only，不逐行刷错、不关掉另一表。
+    markPanelDegraded(table, pulled.reason);
+    return;
+  }
+
+  let pending: PanelRow[];
+  try {
+    // 云新灌回走“不 push”的 DB 合并（同步事务）；不动旧四表的推送开关，也不回推云端新行。
+    pending = mergePanelRows(table, pulled.rows);
+  } catch {
+    // 合并异常同样只降级该表：固定分类、不带原始消息/键值。
+    markPanelDegraded(table, "local_error");
+    return;
+  }
+
+  // 整表拉取 + 合并都成功才解除该表降级（回到 best_effort），并补推本地新行。
+  clearPanelDegraded(table);
+  if (pending.length > 0) pushPanelRows(table, pending);
+  console.log(`[supabase] panel ${table}: remote=${pulled.rows.length} to_push=${pending.length}`);
+}
+
+async function hydratePanelTables(): Promise<void> {
+  for (const table of PANEL_TABLES) {
+    try {
+      await restorePanelTable(table);
+    } catch {
+      // 外层兜底也不外泄异常内容，只把失败的那张表标 local_only。
+      markPanelDegraded(table, "local_error");
+    }
+  }
+}
+
+// 启动时段（app.ts 在接收面板写入前 await）：先旧四表，再两次新表；旧流程失败不跳过后两者。
+export async function hydrateFromSupabase(): Promise<void> {
+  if (!supabaseConfigured()) return;
+  await hydrateLegacyTables();
+  await hydratePanelTables();
 }

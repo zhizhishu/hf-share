@@ -10,7 +10,7 @@
 //          ⚠ cfMint 依赖 new_address 同名幂等刷 jwt；真 canonical admin/new_address 对已存在地址可能非幂等，
 //            待 roastalpha-cf 上线后改走 /admin/show_password/:id 或 /admin/mails?address= 实测校准。
 import type { TempProvider } from "./temp-providers";
-import { fetchIcloudBodies, fetchIcloudBody } from "./icloud-imap";
+import { fetchIcloudBodies, type IcloudBodyStatus, type IcloudFetchResult } from "./icloud-imap";
 import { retryAsync } from "./http-retry";
 import { getSetting, setSetting } from "./db";
 
@@ -39,7 +39,21 @@ export type CfMessageDetail = CfMessageSummary & {
   recipientHint?: string | null;
   bodyText?: string | null;
   bodyHtml?: string | null;
+  // ---- 以下为面板专用适配字段（按只读审查 §4.2：新字段只进新适配契约，不进冻结的 /ext）。
+  // ext-egress.ts 的 extReadMails/extReadSingle 逐字段显式投影，故这些字段不会泄漏到 /ext 响应。
+  /** 正文实际来源；只有真的拿到正文才标注（拿不到时缺省，不谎称来源）。 */
+  bodySource?: IcloudBodySource;
+  /** 引擎正文不可用、尝试面板直连 IMAP 兜底时的真实结果（含身份不可用而拒绝兜底）。 */
+  bodyFallbackStatus?: IcloudBodyFallbackStatus;
+  /** 本次实际服务的引擎 account_id（多账号时便于面板对账）。 */
+  accountId?: string;
+  /** explicit=provider 配了 accountId；legacy-single=旧配置缺省且引擎只有一个账号，自动映射。 */
+  accountSelection?: IcloudAccountSelection;
 };
+export type IcloudBodySource = "engine" | "imap";
+/** icloud-imap 的取正文状态 + 面板侧新增的 identity_unavailable（无法确认账户身份，拒绝兜底）。 */
+export type IcloudBodyFallbackStatus = IcloudBodyStatus | "identity_unavailable";
+export type IcloudAccountSelection = "explicit" | "legacy-single";
 export type CfSendInput = { from: string; to: string[]; subject?: string; body?: string; html?: boolean };
 export type CfForwarding = { enabled: boolean; forwardTo: string[]; forwardedUids?: number[] };
 
@@ -142,11 +156,14 @@ function cfMap(m: any, alias: string): CfMessageSummary {
 }
 
 /* ===================== icloud 类型（icloud-hme Go 服务壳） ===================== */
-// 全部 /api/* 走 Basic Auth（user 固定 "claw"，pass = provider.password）；
-// 返回统一 {success,data} 或 {success:false,message}——success=false 或非 2xx 一律抛，成功返回 data。
+// 全部 /api/* 走 Basic Auth（user 固定 "claw"，pass = provider.password）：引擎侧这是设计好的
+// 机器对机器门（private/icloud-hme/internal/server/auth.go:53-77），不是 session/CSRF 绕过。
+// 返回统一 {success,data} 或 {success:false,code,message}——success=false 或非 2xx 一律抛，成功返回 data。
+// 用到的端点：GET /api/accounts、GET /api/aliases、GET|DELETE /api/inbox/:id、
+// GET /api/inbox、POST /api/create、POST /api/send、POST /api/accounts/:id/login。
 
 // 引擎业务性 4xx（错误信封 {success:false,code,message}）：带引擎原始状态码抛出，
-// 由 server/index.ts 全局 errorHandler 映射成同状态码 4xx 响应（message 原样透传）。
+// 由 server/app.ts 的全局 setErrorHandler 映射成同状态码 4xx 响应（message 原样透传；code 加 ENGINE_ 前缀）。
 // 5xx / 网络错误仍抛普通 Error → 500。
 export class EngineHttpError extends Error {
   readonly status: number;
@@ -192,13 +209,74 @@ async function icloudApi<T = any>(
   return (j?.data) as T;
 }
 
-// 取多账号 account_id：优先 provider.accountId，否则 /api/accounts 取第一个；都取不到抛。
+// 取多账号 account_id。旧配置 (provider.accountId 缺省) 只在引擎**恰好一个可用账号**时兼容映射，
+// 多个可用账号一律报歧义（绝不“取第一个”），零可用账号报明确错误；显式 accountId 不过滤，交引擎自己校验。
+// 账号公开契约（只读核对 private/icloud-hme/internal/account/public.go:14-31）：
+//   status       active / pending(等待配置或验证凭据) / error(凭据验证失败)（public.go:49-58）
+//   has_cookies / has_app_password / mailbox{provider,email,imap_host,imap_port}（password 不下发）
+// 这里只能用公开字段判可用性，绝不能用“取不到就猜”的启发式。
+type IcloudAccountMailbox = { provider?: string; email?: string; imap_host?: string; imap_port?: number };
+type IcloudAccountSummary = {
+  id: string;
+  name?: string;
+  icloud_email?: string;
+  email?: string;
+  status?: string;
+  has_app_password?: boolean;
+  has_cookies?: boolean;
+  mailbox?: IcloudAccountMailbox | null;
+};
+
+// /api/accounts 的 data 目前是数组；兼容 {accounts:[...]} / {data:{accounts:[...]}} 一类包装壳。
+function icloudAccountList(raw: unknown): IcloudAccountSummary[] {
+  const any = raw as any;
+  const list = Array.isArray(raw) ? raw : (any?.accounts ?? any?.data?.accounts ?? any?.data ?? []);
+  return (Array.isArray(list) ? list : []).filter((a: any) => a && String(a?.id ?? "") !== "") as IcloudAccountSummary[];
+}
+
+/**
+ * 可用的确定判据：引擎明确说 active，且至少有一条面板能用的凭据路径（Cookie / App 专用密码 / 外部收件箱）。
+ * - pending/error 不算（否则一个陈旧 pending 账号就能把单可用账号的旧配置打成 ACCOUNT_AMBIGUOUS）；
+ * - active 但三样全无也不算（只能变成深处一个令人误解的 5xx）；
+ * - status 缺失一律不算（不拿缺字段当 active 猜）。
+ */
+function icloudAccountUsable(account: IcloudAccountSummary): boolean {
+  if ((account.status ?? "").trim().toLowerCase() !== "active") return false;
+  return account.has_app_password === true || account.has_cookies === true || Boolean(account.mailbox);
+}
+
+type ResolvedIcloudAccount = {
+  accountId: string;
+  selection: IcloudAccountSelection;
+  /** 解析时顺手拿到的账号列表（仅 legacy-single 路径有），避免为了身份校验再拉一次。 */
+  accounts?: IcloudAccountSummary[];
+};
+
+async function resolveIcloudAccount(provider: TempProvider, known?: IcloudAccountSummary[]): Promise<ResolvedIcloudAccount> {
+  // 显式选择不做客户端可用性过滤：配置就是意图，存在性/可用性由引擎校验并返回真实错误。
+  if (provider.accountId) return { accountId: provider.accountId, selection: "explicit" };
+  const accounts = known ?? icloudAccountList(await icloudApi<unknown>(provider, "GET", "/api/accounts"));
+  if (accounts.length === 0) throw new Error("未配置 iCloud 账号（引擎 /api/accounts 为空）");
+  const usable = accounts.filter(icloudAccountUsable);
+  if (usable.length === 0) {
+    throw new Error(
+      `未配置可用的 iCloud 账号（引擎 ${accounts.length} 个账号均为 pending/error 或缺凭据，请先在引擎侧完成凭据验证）`
+    );
+  }
+  if (usable.length > 1) {
+    // 面板侧配置歧义：走 EngineHttpError 以便沿用现有错误信封（app.ts 的 setErrorHandler → {success:false,code,message}），
+    // 但不冒充引擎错误（code 显式叫 ACCOUNT_AMBIGUOUS），也不回显任何凭据。
+    throw new EngineHttpError(
+      400,
+      "ACCOUNT_AMBIGUOUS",
+      `iCloud 源有 ${usable.length} 个可用账号，请显式指定 accountId（account_id）后重试`
+    );
+  }
+  return { accountId: String(usable[0].id), selection: "legacy-single", accounts };
+}
+
 async function icloudAccountId(provider: TempProvider): Promise<string> {
-  if (provider.accountId) return provider.accountId;
-  const accounts = await icloudApi<Array<{ id: string }> | null>(provider, "GET", "/api/accounts");
-  const id = accounts?.[0]?.id;
-  if (!id) throw new Error("未配置 iCloud 账号");
-  return String(id);
+  return (await resolveIcloudAccount(provider)).accountId;
 }
 
 /* ===================== 对外统一接口（按 type 分流） ===================== */
@@ -209,9 +287,11 @@ export function cfDomain(provider: TempProvider): string {
 
 export async function cfStatus(provider: TempProvider): Promise<any> {
   if (provider.type === "icloud") {
-    // GET /api/accounts 通即视为已连（失败抛，让面板显未连）
-    await icloudApi(provider, "GET", "/api/accounts");
-    return { domain: cfDomain(provider) };
+    // 先 GET /api/accounts 做连通性探针（失败抛，让面板显示未连），再从同一份响应里解析账号：
+    // legacy-single 说明旧配置被兼容映射，应提示保存 accountId。
+    const accounts = icloudAccountList(await icloudApi<unknown>(provider, "GET", "/api/accounts"));
+    const account = await resolveIcloudAccount(provider, accounts);
+    return { domain: cfDomain(provider), accountId: account.accountId, accountSelection: account.selection };
   }
   if (provider.type === "cf") {
     // 用只读 admin 端点 /admin/address 验证 x-admin-auth（200=通）。
@@ -377,56 +457,27 @@ export async function cfListAliases(provider: TempProvider): Promise<CfAlias[]> 
   return data.aliases ?? [];
 }
 
-// 面板直连 IMAP 的账户绑定校验：把 provider.accountId 换成引擎里的邮箱地址，
+// 面板直连 IMAP 的账户绑定校验：把已解析的 accountId 换成引擎真正在用的收件身份，
 // 与面板凭据身份比对，不一致就不兜底（否则两个账号同 UID 会串正文）。
-const icloudAccountEmailCache = new Map<string, { email: string; at: number }>();
-async function icloudAccountEmail(provider: TempProvider): Promise<string | null> {
-  const id = provider.accountId;
-  if (!id) return null;
-  const hit = icloudAccountEmailCache.get(provider.id);
-  if (hit && Date.now() - hit.at < 60_000) return hit.email;
+// 拿不到/不敢确认身份时返回 null —— 调用方必须拒绝兜底（不猜账号、不跨号取正文）。
+// 故意不做时间缓存：身份配置（新增外部收件箱等）变更后不能有“旧身份窗口”。
+async function icloudAccountEmail(
+  provider: TempProvider,
+  accountId: string,
+  known?: IcloudAccountSummary[]
+): Promise<string | null> {
+  if (!accountId) return null;
   try {
-    const raw = await icloudApi<any>(provider, "GET", "/api/accounts");
-    const list: any[] = Array.isArray(raw) ? raw : (raw?.accounts ?? raw?.data?.accounts ?? raw?.data ?? []);
-    const acc = (Array.isArray(list) ? list : []).find((a) => String(a?.id ?? "") === String(id));
-    const email: string | null = acc?.icloud_email ?? acc?.email ?? null;
-    if (email) {
-      icloudAccountEmailCache.set(provider.id, { email, at: Date.now() });
-      return email;
-    }
-  } catch { /* 拿不到身份就退化为不做绑定校验 */ }
+    const accounts = known ?? icloudAccountList(await icloudApi<unknown>(provider, "GET", "/api/accounts"));
+    const acc = accounts.find((a) => String(a?.id ?? "") === String(accountId));
+    // 引擎取信身份优先级（private/icloud-hme/internal/account/manager.go:636-639）：
+    // 配了外部收件箱 (Mailbox.Email+Password) 就用那个信箱，否则才用 ICloudEmail/AppPassword。
+    // mailbox-backed 账号的 UID 属于另一个信箱，面板 ICLOUD_* 凭据连的不是它 → 读不到同一封，
+    // 必须 fail closed（返回 null → 调用方标 identity_unavailable）。
+    if (acc?.mailbox) return null;
+    return (acc?.icloud_email ?? acc?.email ?? "").trim() || null;
+  } catch { /* 拉不到账号列表 → 身份不可用，调用方拒绝兜底 */ }
   return null;
-}
-
-// ---------- iCloud 收件箱摘要缓存：只给「读单封」用，列表/轮询永远走实时 ----------
-// 摘要是引擎刚给的事实（UID 在同一信箱里不复用），短 TTL 只是防内存无限涨。
-const ICLOUD_SUMMARY_TTL_MS = 2 * 60 * 1000;
-const ICLOUD_SUMMARY_MAX = 500;
-const icloudSummaries = new Map<string, Map<number, { s: CfMessageSummary; at: number }>>();
-
-function rememberIcloudSummaries(providerId: string, list: CfMessageSummary[]): void {
-  let byUid = icloudSummaries.get(providerId);
-  if (!byUid) icloudSummaries.set(providerId, (byUid = new Map()));
-  const now = Date.now();
-  for (const s of list) {
-    if (!s.uid) continue;
-    byUid.delete(s.uid); // 重新插入 = 移到最新，便于按插入序淘汰
-    byUid.set(s.uid, { s, at: now });
-  }
-  while (byUid.size > ICLOUD_SUMMARY_MAX) {
-    const oldest = byUid.keys().next().value;
-    if (oldest === undefined) break;
-    byUid.delete(oldest);
-  }
-}
-
-/** 命中条件与引擎按 alias 过滤等价：指定了 alias 时，收件人必须包含它。 */
-function recalledIcloudSummary(providerId: string, alias: string, uid: number): CfMessageSummary | null {
-  const hit = icloudSummaries.get(providerId)?.get(Number(uid));
-  if (!hit || Date.now() - hit.at > ICLOUD_SUMMARY_TTL_MS) return null;
-  const want = (alias || "").trim().toLowerCase();
-  if (want && !(hit.s.to ?? "").toLowerCase().includes(want)) return null;
-  return hit.s;
 }
 
 export async function cfInbox(provider: TempProvider, alias: string): Promise<CfMessageSummary[]> {
@@ -444,10 +495,10 @@ export async function cfInbox(provider: TempProvider, alias: string): Promise<Cf
       to: m.to ?? null,
       date: m.date ?? null,
       preview: m.preview ?? null,
+      // 引擎摘要无 body_html 字段（FullMessage 只有 body/content_type）；保留透传以便引擎将来补字段
       bodyHtml: m.body_html ?? null,
       messageId: String(m.id)
     }));
-    rememberIcloudSummaries(provider.id, list);
     return list;
   }
   if (provider.type === "cf") {
@@ -461,20 +512,32 @@ export async function cfInbox(provider: TempProvider, alias: string): Promise<Cf
   return data.messages ?? [];
 }
 
+// ---------- 测试注入点：iCloud 正文兜底取数（生产默认就是 icloud-imap 的真实实现）----------
+// 与 listener-manager 的 setListenerClientFactory 同一约定：只有单测替换，生产不读环境变量。
+// 只伪造“从 IMAP 取原始报文并解析”这一层边界；账户解析/身份校验/bodySource/兜底判定仍跑真实代码。
+// （icloud-imap.ts 不在本组写权限内，所以注入口放在适配层 cf-mail.ts。）
+export type IcloudBodyFetcher = typeof fetchIcloudBodies;
+let icloudBodyFetcher: IcloudBodyFetcher = fetchIcloudBodies;
+export function setIcloudBodyFetcherForTests(fetcher: IcloudBodyFetcher | null): void {
+  icloudBodyFetcher = fetcher ?? fetchIcloudBodies;
+}
+
 // 出口列表用：带全量正文(text+html)，对齐 canonical /api/parsed_mails（列表也给完整 parsed，而非 preview 截断）。
 // cf：一次 parsed_mails 全量本就含正文，零额外往返；php：摘要切片后逐封补全量。
 export async function cfInboxRich(provider: TempProvider, alias: string, limit: number, offset: number): Promise<CfMessageDetail[]> {
   if (provider.type === "icloud") {
-    // 引擎只给被洗过的 preview（multipart 时常为空）。只有「两个正文都空」才兜底 ——
+    // 引擎摘要只给被洗过的 preview（multipart 时常常为空）。只有「两个正文都空」才兜底 ——
     // 否则纯文本邮件（本来就没 HTML）每次读列表都要白连一次 IMAP。
-    // 正文一律以面板直连结果优先，和 cfMessage 保持同一优先级。
+    // 兜底前先确认 provider 账号身份：身份不可用就不兜底（不猜账号）。
     const summaries = (await cfInbox(provider, alias)).slice(offset, offset + limit);
     const blank = (v: string | null | undefined) => !(v ?? "").trim();
     const need = summaries.filter((s) => blank(s.preview) && blank(s.bodyHtml)).map((s) => Number(s.uid));
-    const fetched =
-      need.length > 0
-        ? await fetchIcloudBodies(need, { expectedEmail: await icloudAccountEmail(provider) })
-        : null;
+    let fetched: IcloudFetchResult | null = null;
+    if (need.length > 0) {
+      const account = await resolveIcloudAccount(provider);
+      const expectedEmail = await icloudAccountEmail(provider, account.accountId, account.accounts);
+      if (expectedEmail) fetched = await icloudBodyFetcher(need, { expectedEmail });
+    }
     return summaries.map((s) => {
       const b = fetched?.bodies.get(Number(s.uid));
       return { ...s, bodyText: b?.text ?? s.preview ?? null, bodyHtml: b?.html ?? s.bodyHtml ?? null };
@@ -498,7 +561,9 @@ export async function cfInboxRich(provider: TempProvider, alias: string, limit: 
 }
 
 export async function cfSent(provider: TempProvider, alias: string): Promise<CfMessageSummary[]> {
-  if (provider.type === "icloud") return []; // icloud-hme 只收不发，无已发
+  // 引擎有 POST /api/send（面板 cfSend 已接），但没有「已发列表」端点，所以无法列出已发 ——
+  // 这不是“只收不发”，是“能发但没有已发查询口”。
+  if (provider.type === "icloud") return [];
   if (provider.type === "cf") return []; // cf 壳无已发
   const data = await phpApi<{ messages?: CfMessageSummary[] }>(provider, "external_sent", { query: { alias } });
   return data.messages ?? [];
@@ -521,25 +586,97 @@ export async function cfSearch(
   }).slice(0, query.limit ?? 50);
 }
 
-export async function cfMessage(provider: TempProvider, alias: string, uid: number): Promise<CfMessageDetail> {
-  if (provider.type === "icloud") {
-    // icloud-hme 无单封详情口，只能拉 inbox 找 uid（2~7s）。刚列过的信先查摘要缓存，命中就省掉这一趟；
-    // 正文缺失时用面板直连 IMAP 取原始报文解析
-    const s =
-      recalledIcloudSummary(provider.id, alias, uid) ??
-      (await cfInbox(provider, alias)).find((x) => Number(x.uid) === Number(uid));
-    if (!s) throw new Error("iCloud HME 未找到该邮件");
-    let bodyText = s.preview ?? null;
-    let bodyHtml = s.bodyHtml ?? null;
-    if (!(bodyText ?? "").trim() && !(bodyHtml ?? "").trim()) {
-      const b = await fetchIcloudBody(Number(uid), { expectedEmail: await icloudAccountEmail(provider) });
-      if (b) {
-        bodyText = b.text ?? bodyText;
-        bodyHtml = b.html ?? bodyHtml;
-      }
-    }
-    return { ...s, bodyText, bodyHtml, recipientHint: alias };
+// ---------- iCloud 单封详情 ----------
+// 引擎事实（只读核对 private/icloud-hme）：GET /api/inbox/:message_id?account_id=... 已存在
+// （internal/server/server.go:134,252-264），返回 FullMessage = Message + {body, content_type}
+// （internal/mail/client.go:45-50,450-478）。但 readBody 只认顶层 Content-Type
+// （client.go:577-599）：multipart/* 拿到的是未解析的 MIME 原文（或者被洗成空串），
+// 所以“换成单封端点就能拿到完整正文”是错的 —— 必须保留面板直连 IMAP 的解析兜底。
+
+type IcloudEngineMessage = {
+  id?: string | number;
+  from?: string;
+  to?: string;
+  subject?: string;
+  date?: string;
+  preview?: string;
+  body?: string;
+  content_type?: string;
+};
+
+// 非空 MIME 边界文本不算正文成功：同时出现 boundary 行与 MIME 头才判为原始多段报文，
+// 避免把普通纯文本（如以 "-- " 开头的签名）误判成 MIME。
+const MIME_BOUNDARY_LINE = /(^|\n)--[A-Za-z0-9'()+_,\-./:=?@]{6,}(\r?\n|$)/;
+const MIME_HEADER_LINE = /(^|\n)(content-type|content-transfer-encoding):/i;
+
+/** 引擎给的 body 能不能直接当正文：空 → 不能；multipart/* 或未解析 MIME 原文 → 不能。 */
+export function icloudEngineBodyUsable(body: string | null | undefined, contentType: string | null | undefined): boolean {
+  const text = (body ?? "").trim();
+  if (!text) return false;
+  if ((contentType ?? "").trim().toLowerCase().startsWith("multipart/")) return false;
+  if (MIME_BOUNDARY_LINE.test(text) && MIME_HEADER_LINE.test(text)) return false;
+  return true;
+}
+
+async function icloudMessageDetail(provider: TempProvider, alias: string, uid: number): Promise<CfMessageDetail> {
+  const account = await resolveIcloudAccount(provider);
+  const engine = await icloudApi<IcloudEngineMessage | null>(
+    provider,
+    "GET",
+    `/api/inbox/${encodeURIComponent(String(uid))}?account_id=${encodeURIComponent(account.accountId)}`
+  );
+  if (!engine) throw new Error("iCloud HME 未返回该邮件详情");
+
+  const numUid = Number(engine.id) || Number(uid);
+  const engineBody = (engine.body ?? "").trim() ? String(engine.body) : null;
+  const detail: CfMessageDetail = {
+    uid: numUid,
+    subject: engine.subject ?? null,
+    from: engine.from ?? null,
+    to: engine.to ?? null,
+    date: engine.date ?? null,
+    preview: engine.preview ?? null,
+    messageId: engine.id != null ? String(engine.id) : String(uid),
+    recipientHint: alias,
+    // 引擎没有 html 字段（见上）；别把 body 冒充 html
+    bodyText: null,
+    bodyHtml: null,
+    accountId: account.accountId,
+    accountSelection: account.selection
+  };
+
+  if (icloudEngineBodyUsable(engine.body, engine.content_type)) {
+    detail.bodyText = engineBody;
+    detail.bodySource = "engine";
+    return detail;
   }
+
+  // 兜底：面板直连 IMAP + simpleParser 解析原始报文（8MB 上限、单账号串行、10min 缓存）。
+  // 必须先确认 provider 账户身份：拿不到就不兜底（不猜、不跨号），如实标记 identity_unavailable。
+  const expectedEmail = await icloudAccountEmail(provider, account.accountId, account.accounts);
+  if (!expectedEmail) {
+    detail.bodyFallbackStatus = "identity_unavailable";
+    return detail;
+  }
+  const fetched = await icloudBodyFetcher([numUid], { expectedEmail });
+  const imap = fetched.bodies.get(numUid);
+  const text = (imap?.text ?? "").trim() ? imap!.text! : null;
+  const html = (imap?.html ?? "").trim() ? imap!.html! : null;
+  if (text || html) {
+    detail.bodyText = text;
+    detail.bodyHtml = html;
+    detail.bodySource = "imap";
+    detail.bodyFallbackStatus = "ok";
+    // 引擎 preview 对 multipart 是 MIME 垃圾：用真正文重算，否则列表仍显示乱码
+    detail.preview = snippet(text ?? html) ?? detail.preview;
+  } else {
+    detail.bodyFallbackStatus = fetched.failed.get(numUid) ?? (fetched.status === "ok" ? "unavailable" : fetched.status);
+  }
+  return detail;
+}
+
+export async function cfMessage(provider: TempProvider, alias: string, uid: number): Promise<CfMessageDetail> {
+  if (provider.type === "icloud") return icloudMessageDetail(provider, alias, uid);
   if (provider.type === "cf") {
     const mails = await cfReadParsed(provider, localOf(alias), 100);
     const m = mails.find((x) => Number(x.id) === Number(uid)) ?? {};

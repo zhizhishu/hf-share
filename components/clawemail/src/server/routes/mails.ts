@@ -4,12 +4,10 @@ import type { MailDetail } from "@clawemail/node-sdk";
 import { deleteRemoteMail, getMailClient, listRemoteInboxMessageIds, readRemoteMail } from "../claw-mail";
 import {
   deleteMailById,
-  deleteMailsByProviderIds,
   getMailById,
   getMailByProviderId,
   listActiveMailboxes,
   listAttachments,
-  listMailProviderIds,
   listMails,
   saveMail
 } from "../db";
@@ -32,10 +30,7 @@ function attachmentList(mail: MailDetail) {
 
 async function syncMailboxInbox(mailboxEmail: string): Promise<void> {
   const remoteIds = await listRemoteInboxMessageIds(mailboxEmail);
-  const remoteIdSet = new Set(remoteIds);
-  const localIds = listMailProviderIds(mailboxEmail);
-  const staleLocalIds = localIds.filter((id) => !remoteIdSet.has(id));
-  deleteMailsByProviderIds(mailboxEmail, staleLocalIds);
+  // A bounded inbox window can prove presence, never deletion.
 
   for (const providerMailId of remoteIds) {
     if (getMailByProviderId(mailboxEmail, providerMailId)) continue;

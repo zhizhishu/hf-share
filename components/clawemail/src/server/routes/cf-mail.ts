@@ -220,6 +220,9 @@ export async function cfMailRoutes(app: FastifyInstance): Promise<void> {
     const query = messageQuery.parse(request.query);
     const provider = getProvider(query.provider);
     if (!provider) return reply.code(400).send({ error: "temp-mail provider is not configured" });
+    // iCloud 源这里走引擎单封端点 GET /api/inbox/:id?account_id=...（不再是“扫 inbox 找 uid”），
+    // 返回体额外带面板专用字段 bodySource/bodyFallbackStatus/accountId/accountSelection；
+    // 不往冻结的 /ext 加字段（ext-egress 逐字段显式投影）。alias 对 iCloud 只是 recipientHint。
     return cfMessage(provider, query.alias, query.uid);
   });
 

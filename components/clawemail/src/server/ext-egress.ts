@@ -84,7 +84,8 @@ function checkSendQuota(): void {
 export async function extAttachment(p: AddrPayload, mailId: string, partId: string): Promise<{ contentType: string; filename: string; stream: () => NodeJS.ReadableStream }> {
   if (p.b !== "claw") throw new Error("临时邮箱暂不支持出口附件下载");
   const att = await getMailClient(p.a).mail.getAttachment({ id: mailId, part: partId });
-  return { contentType: att.contentType || "application/octet-stream", filename: att.filename || "attachment", stream: att.stream };
+  // stream 必须是绑定到 AttachmentResponse 实例的调用（SDK 的 stream() 依赖 this，取出裸方法会丢 this）
+  return { contentType: att.contentType || "application/octet-stream", filename: att.filename || "attachment", stream: () => att.stream() };
 }
 
 // ---------- 每址签名令牌（无状态，HMAC-SHA256）----------
