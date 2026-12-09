@@ -13,10 +13,14 @@ const GATE_DIR = path.resolve(__dirname, '../public/gate');
 const COOKIE_NAME = 'cloudspace_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-// Paths that must never be gated: container health, the MCP families (Bearer
-// guarded), legacy SSE endpoints, and the gate's own cover assets + login API.
+// Paths that must never be gated: container health/readiness, the MCP families
+// (Bearer guarded), legacy SSE endpoints, and the gate's own cover assets + login API.
+// /clawemail is deliberately NOT listed: the mounted reverse proxy is registered
+// before this middleware, so it never reaches the cover. Adding a static exemption
+// would create an ungated /clawemail alias into the gateway catch-all when
+// MOUNT_MAIL is off and ENABLE_GATEWAY_PROXY is on.
 const EXEMPT_PATH_RE =
-  /^\/(health$|mcp(\/|$)|libresearch\/mcp|fusion\/mcp|sse(\/|$)|messages(\/|$)|gate(\/|$)|api\/gate\/|api\/perplexity\/sync-token$)/;
+  /^\/(health$|readyz$|mcp(\/|$)|libresearch\/mcp|fusion\/mcp|sse(\/|$)|messages(\/|$)|gate(\/|$)|api\/gate\/|api\/perplexity\/sync-token$)/;
 
 function safeEqual(left = '', right = '') {
   const leftBuffer = Buffer.from(String(left));
@@ -124,15 +128,33 @@ function loadCover() {
   return coverHtmlCache;
 }
 
-export function createSiteGate({ password = '', secret = '' } = {}) {
+export function createSiteGate({ password = '', secret = '', enabled: explicitlyEnabled = false } = {}) {
   const code = String(password || '');
+  // Three distinct states, because "no password" alone must not be reported as
+  // "protected":
+  //   enabled      — a password exists, the cover gate is really on.
+  //   disabled     — no password and no explicit enable request; the gate is off.
+  //   misconfigured — explicitly enabled without a password; refuse to serve rather
+  //                   than silently removing the cover (fail closed).
   const enabled = code.length > 0;
+  const misconfigured = !enabled && Boolean(explicitlyEnabled);
+  const state = enabled ? 'enabled' : misconfigured ? 'misconfigured' : 'disabled';
   const sessionSecret = String(secret || code || randomBytes(32).toString('base64url'));
 
   const isAuthenticated = (req) =>
     verifySessionCookieValue(parseCookies(req.headers.cookie).cloudspace_session ?? '', sessionSecret);
 
   const middleware = (req, res, next) => {
+    if (misconfigured) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(503).json({
+        error: {
+          code: 'SITE_GATE_MISCONFIGURED',
+          message: 'SITE_GATE_ENABLED is on but SITE_GATE_PASSWORD is empty; refusing to serve an unprotected site.'
+        }
+      });
+      return;
+    }
     if (!enabled) return next();
     if (EXEMPT_PATH_RE.test(req.path || '/')) return next();
     if (carriesMachineToken(req)) return next();
@@ -148,8 +170,12 @@ export function createSiteGate({ password = '', secret = '' } = {}) {
   };
 
   const login = (req, res) => {
+    if (misconfigured) {
+      res.status(503).json({ ok: false, gateEnabled: false, gateState: state, error: { code: 'SITE_GATE_MISCONFIGURED' } });
+      return;
+    }
     if (!enabled) {
-      res.json({ ok: true, gateEnabled: false });
+      res.json({ ok: true, gateEnabled: false, gateState: state });
       return;
     }
     const supplied = String(req.body?.password ?? req.body?.token ?? '');
@@ -169,5 +195,5 @@ export function createSiteGate({ password = '', secret = '' } = {}) {
     res.json({ ok: true });
   };
 
-  return { enabled, middleware, login, logout, gateDir: GATE_DIR };
+  return { enabled, explicitlyEnabled: Boolean(explicitlyEnabled), state, middleware, login, logout, gateDir: GATE_DIR };
 }

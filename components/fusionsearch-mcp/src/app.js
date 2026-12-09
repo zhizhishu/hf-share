@@ -49,7 +49,7 @@ import {
 import { SourceCache, mergeSources, newSessionId } from './sourceCache.js';
 import { SMART_STRATEGY_IDS } from './smartStrategies.js';
 import { createMcpProgressReporter } from './progressReporter.js';
-import { createAuth } from './auth.js';
+import { createAuth, resolveAdminAuthConfiguration } from './auth.js';
 import { createSiteGate } from './siteGate.js';
 import { configureLogger, getLogFilePath, getRecentMemoryLogs, logEvent, matchesLogFilter, readLogEntries, subscribeLogs } from './logger.js';
 
@@ -60,7 +60,7 @@ const ADMIN_TEST_TIMEOUT_MS = 15_000;
 export const DEFAULT_CONFIG = {
   serverName: 'fusionsearch-mcp',
   serverVersion: '1.0.0',
-  searchEndpoint: 'https://echocq-libresearch.hf.space/search',
+  searchEndpoint: '',
   searchShChatEndpoint: '',
   searchShApiKey: '',
   searchShProjectUrl: 'https://github.com/lza6/Search-2api',
@@ -423,14 +423,527 @@ function asyncHandler(handler) {
   };
 }
 
+const ENABLED_FLAG_VALUES = new Set(['true', '1', 'yes', 'on']);
+
+function flagState(value) {
+  if (value === undefined) return undefined;
+  const text = String(value).trim();
+  if (!text) return undefined;
+  return ENABLED_FLAG_VALUES.has(text.toLowerCase());
+}
+
 function envEnabled(name, fallback = false) {
-  if (process.env[name] === undefined) return fallback;
-  return ['true', '1', 'yes', 'on'].includes(process.env[name].toLowerCase());
+  const state = flagState(process.env[name]);
+  return state === undefined ? fallback : state;
+}
+
+function mountEnabledIn(env, name) {
+  const state = flagState(env?.[name]);
+  return state === true;
+}
+
+// Same helper as mountEnabledIn(process.env, ...) so readiness checks and the
+// actual proxy registrations cannot drift on whitespace/case/truthy spelling.
+function mountEnabled(name) {
+  return mountEnabledIn(process.env, name);
 }
 
 function normalizeBaseUrl(value, fallback) {
   const base = (value || fallback).trim();
   return base.endsWith('/') ? base.slice(0, -1) : base;
+}
+
+// ---------------------------------------------------------------------------
+// Machine readiness (/readyz).
+//
+// Contract: public JSON, no secrets, bounded probes, and only services that are
+// actually enabled for this deployment are allowed to make the aggregate fail.
+// A reverse-proxy lock page / SPA fallback returning HTTP 200 HTML is explicitly
+// NOT healthy: every HTTP probe must answer application/json with the expected
+// shape before it counts.
+// ---------------------------------------------------------------------------
+
+const READINESS_DEFAULT_TIMEOUT_MS = 2_500;
+const READINESS_MIN_TIMEOUT_MS = 50;
+const READINESS_MAX_TIMEOUT_MS = 10_000;
+const READINESS_MAX_BODY_CHARS = 64 * 1024;
+const CLOUDSPACE_RESTORE_STATUS_VALUES = new Set(['disabled', 'pending', 'restored', 'empty', 'failed']);
+const CLOUDSPACE_RESTORE_DEFAULT_PATH = '/opt/app/data/restore-status.json';
+
+function envFlagFrom(env, name) {
+  return flagState(env?.[name]);
+}
+
+function readinessProbeTimeoutMs(env = process.env) {
+  const parsed = Number.parseInt(env?.READINESS_PROBE_TIMEOUT_MS ?? '', 10);
+  if (!Number.isFinite(parsed)) return READINESS_DEFAULT_TIMEOUT_MS;
+  return Math.min(READINESS_MAX_TIMEOUT_MS, Math.max(READINESS_MIN_TIMEOUT_MS, parsed));
+}
+
+function stampSha(value, fallback) {
+  return /^[a-f0-9]{40}$/i.test(value ?? '') ? value.toLowerCase() : fallback;
+}
+
+// Same validation as /health so both endpoints report one build stamp pair.
+function buildHealthStamps(env = process.env) {
+  const gitSha = stampSha(env.APP_GIT_SHA, 'dev');
+  const icloudHmeSha = stampSha(env.ICLOUD_HME_SHA, 'unknown');
+  const timestamp = env.APP_BUILT_AT ?? '';
+  const builtAt = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(timestamp) ? timestamp : 'unknown';
+  return {
+    gitSha,
+    gitShortSha: gitSha.length === 40 ? gitSha.slice(0, 7) : gitSha,
+    icloudHmeSha,
+    icloudHmeShortSha: icloudHmeSha.length === 40 ? icloudHmeSha.slice(0, 7) : icloudHmeSha,
+    builtAt
+  };
+}
+
+function readinessPort(env, name, fallback) {
+  const raw = String(env?.[name] ?? '').trim();
+  return /^\d{1,5}$/.test(raw) ? raw : fallback;
+}
+
+// Effective restore switch copied from the all-in-one shell contract:
+//   ${SUPABASE_RESTORE_ON_START:-${SUPABASE_BACKUP_ENABLED:-false}}
+// An explicit false on SUPABASE_RESTORE_ON_START wins; an empty value falls
+// through exactly like the shell `${VAR:-default}` expansion.
+export function resolveCloudspaceRestoreRequested({ env = process.env } = {}) {
+  const explicitRestore = envFlagFrom(env, 'SUPABASE_RESTORE_ON_START');
+  if (explicitRestore !== undefined) return explicitRestore;
+  const backup = envFlagFrom(env, 'SUPABASE_BACKUP_ENABLED');
+  return backup !== undefined ? backup : false;
+}
+
+function readinessBaseUrl(env, name, fallback) {
+  const raw = String(env?.[name] ?? '').trim().replace(/\/+$/, '');
+  return raw || fallback;
+}
+
+// Probe targets are derived from mount flags, never hard-coded to loopback as a
+// rule. 127.0.0.1 is only the all-in-one default for the co-located subprocesses;
+// split-container deployments override the *_HEALTH_URL variables (for example
+// ICLOUD_HEALTH_URL=http://icloud:8081/api/accounts) without any local validation
+// rejecting a non-loopback address.
+//
+// Core gateway checks are enabled exactly when the gateway proxy itself is enabled
+// (ENABLE_GATEWAY_PROXY, default false standalone). Perplexity is enabled exactly
+// when start.sh would start the local optional service (PERPLEXITY_TOKEN_CONFIG
+// non-empty). These are public, cheap, side-effect-free health contracts:
+//   SearXNG      GET /healthz -> text/plain "OK" (or a JSON /config override)
+//   Search-2api  GET /        -> {message:"Welcome to Search-2api",version}
+//   Perplexity   GET /health  -> {status:"healthy",service:"perplexity-mcp"}
+export function buildReadinessTargets({ env = process.env } = {}) {
+  const targets = {
+    fusion: { enabled: true, kind: 'self' }
+  };
+
+  if (mountEnabledIn(env, 'ENABLE_GATEWAY_PROXY')) {
+    const libreBase = readinessBaseUrl(env, 'LIBRESEARCH_BASE_URL', 'http://127.0.0.1:8080');
+    targets.libresearch = {
+      enabled: true,
+      kind: 'http',
+      validate: 'libresearch',
+      responseKind: 'json-or-text',
+      url: String(env.LIBRESEARCH_HEALTH_URL ?? '').trim() || `${libreBase}/healthz`,
+      headers: {}
+    };
+    const search2apiBase = readinessBaseUrl(env, 'SEARCH2API_BASE_URL', 'http://127.0.0.1:8000');
+    targets.search2api = {
+      enabled: true,
+      kind: 'http',
+      validate: 'search2api',
+      responseKind: 'json',
+      url: String(env.SEARCH2API_HEALTH_URL ?? '').trim() || `${search2apiBase}/`,
+      headers: {}
+    };
+  } else {
+    targets.libresearch = { enabled: false, kind: 'http' };
+    targets.search2api = { enabled: false, kind: 'http' };
+  }
+
+  if (String(env.PERPLEXITY_TOKEN_CONFIG ?? '').trim()) {
+    const perplexityApi = String(env.PERPLEXITY_API_URL ?? '').trim().replace(/\/+$/, '');
+    const perplexityBase = perplexityApi.replace(/\/v1$/i, '') || 'http://127.0.0.1:8001';
+    targets.perplexity = {
+      enabled: true,
+      kind: 'http',
+      validate: 'perplexity',
+      responseKind: 'json',
+      url: String(env.PERPLEXITY_HEALTH_URL ?? '').trim() || `${perplexityBase}/health`,
+      headers: {}
+    };
+  } else {
+    targets.perplexity = { enabled: false, kind: 'http' };
+  }
+
+  if (mountEnabledIn(env, 'MOUNT_MAIL')) {
+    const mailBase = String(env.MAIL_UPSTREAM ?? '').trim().replace(/\/+$/, '');
+    targets.clawemail = {
+      enabled: true,
+      kind: 'http',
+      validate: 'clawemail',
+      responseKind: 'json',
+      url:
+        String(env.MAIL_HEALTH_URL ?? '').trim() ||
+        `${mailBase || `http://127.0.0.1:${readinessPort(env, 'MAIL_PORT', '3100')}`}/health`,
+      headers: {}
+    };
+  } else {
+    targets.clawemail = { enabled: false, kind: 'http' };
+  }
+
+  if (mountEnabledIn(env, 'MOUNT_ICLOUD')) {
+    const gatePassword = String(env.GATE_PASSWORD ?? '');
+    const icloudUrl =
+      String(env.ICLOUD_HEALTH_URL ?? '').trim() ||
+      `http://127.0.0.1:${readinessPort(env, 'ICLOUD_PORT', '8081')}/api/accounts`;
+    targets.icloud = {
+      enabled: true,
+      kind: 'http',
+      validate: 'icloud',
+      responseKind: 'json',
+      url: icloudUrl,
+      headers: gatePassword ? { Authorization: `Basic ${Buffer.from(`claw:${gatePassword}`).toString('base64')}` } : {}
+    };
+  } else {
+    targets.icloud = { enabled: false, kind: 'http' };
+  }
+
+  if (mountEnabledIn(env, 'MOUNT_SUBSTORE')) {
+    const healthPath = String(env.CLOUDSPACE_HEALTH_PATH ?? '').trim() || '/__cloudspace/health';
+    const cloudBase = String(env.SUBSTORE_UPSTREAM ?? '').trim().replace(/\/+$/, '');
+    targets.cloudspace = {
+      enabled: true,
+      kind: 'http',
+      validate: 'cloudspace',
+      responseKind: 'json',
+      url:
+        String(env.CLOUDSPACE_HEALTH_URL ?? '').trim() ||
+        `${cloudBase || `http://127.0.0.1:${readinessPort(env, 'SUBSTORE_GATEWAY_PORT', '7861')}`}${healthPath.startsWith('/') ? healthPath : `/${healthPath}`}`,
+      headers: {}
+    };
+  } else {
+    targets.cloudspace = { enabled: false, kind: 'http' };
+  }
+
+  return targets;
+}
+
+function sanitizeRestoreReason(value, fallback) {
+  const code = String(value ?? '').trim();
+  return /^[A-Za-z0-9._-]{1,64}$/.test(code) ? code : fallback;
+}
+
+function isIso8601(value) {
+  const text = String(value ?? '');
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(text) && Number.isFinite(Date.parse(text));
+}
+
+function readFileBounded(readFile, file, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(Object.assign(new Error('restore status read timed out'), { code: 'READINESS_TIMEOUT' }));
+    }, timeoutMs);
+    timer.unref?.();
+    Promise.resolve()
+      .then(() => readFile(file))
+      .then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        }
+      );
+  });
+}
+
+// Shared CloudSpace restore contract (owned by the CloudSpace stack, read-only here):
+// CLOUDSPACE_RESTORE_STATUS_FILE (default /opt/app/data/restore-status.json)
+// {status: disabled|pending|restored|empty|failed, reason: <fixed non-secret code>, updatedAt: <ISO8601>}.
+// Required only when restore is effectively requested. "empty" is the explicitly
+// approved first-bucket initialization and counts as ready. A disabled status is
+// neutral when restore was not requested and contradictory (not ready) when it was.
+// Only the status enum, a sanitized reason code and the timestamp are echoed; the
+// raw file (which may contain unrelated fields) is never returned or logged here.
+export async function readCloudspaceRestoreStatus({
+  env = process.env,
+  readFile = (file) => fs.promises.readFile(file, 'utf8'),
+  timeoutMs = 1_000
+} = {}) {
+  const requested = resolveCloudspaceRestoreRequested({ env });
+  const filePath = String(env.CLOUDSPACE_RESTORE_STATUS_FILE ?? '').trim() || CLOUDSPACE_RESTORE_DEFAULT_PATH;
+  if (!requested) {
+    return { requested: false, ok: true, status: 'not_required', reason: 'not_requested' };
+  }
+
+  let raw;
+  try {
+    raw = await readFileBounded(readFile, filePath, Math.max(READINESS_MIN_TIMEOUT_MS, Math.min(timeoutMs, READINESS_MAX_TIMEOUT_MS)));
+  } catch {
+    return { requested: true, ok: false, status: 'missing', reason: 'restore_status_missing' };
+  }
+  if (typeof raw !== 'string' || raw.length > READINESS_MAX_BODY_CHARS) {
+    return { requested: true, ok: false, status: 'invalid', reason: 'restore_status_invalid' };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { requested: true, ok: false, status: 'invalid', reason: 'restore_status_invalid' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { requested: true, ok: false, status: 'invalid', reason: 'restore_status_invalid' };
+  }
+
+  const status = String(parsed.status ?? '').trim();
+  if (!CLOUDSPACE_RESTORE_STATUS_VALUES.has(status)) {
+    return { requested: true, ok: false, status: 'invalid', reason: 'restore_status_invalid' };
+  }
+  if (!isIso8601(parsed.updatedAt)) {
+    return { requested: true, ok: false, status, reason: 'restore_status_invalid' };
+  }
+
+  const updatedAt = new Date(parsed.updatedAt).toISOString();
+  if (status === 'restored' || status === 'empty') {
+    return { requested: true, ok: true, status, reason: 'ok', updatedAt };
+  }
+  if (status === 'pending') {
+    return { requested: true, ok: false, status, reason: sanitizeRestoreReason(parsed.reason, 'restore_pending'), updatedAt };
+  }
+  if (status === 'failed') {
+    return { requested: true, ok: false, status, reason: sanitizeRestoreReason(parsed.reason, 'restore_failed'), updatedAt };
+  }
+  // status === 'disabled' while restore was requested: the stack and the launch
+  // config disagree, so this is not a ready state.
+  return { requested: true, ok: false, status, reason: 'restore_disabled', updatedAt };
+}
+
+function classifyProbeFailure(error) {
+  const name = String(error?.name ?? '');
+  if (name === 'TimeoutError' || name === 'AbortError' || error?.code === 'ABORT_ERR') return 'timeout';
+  return 'unreachable';
+}
+
+function contentTypeAllowed(kind, contentType) {
+  if (kind === 'json-or-text') {
+    // SearXNG /healthz returns the literal body "OK"; Flask may label it
+    // text/html. The exact-body check below keeps real cover HTML a failure.
+    return (
+      contentType.includes('application/json') ||
+      contentType.includes('text/plain') ||
+      contentType.includes('text/html')
+    );
+  }
+  return contentType.includes('application/json');
+}
+
+async function discardResponseBody(response) {
+  try {
+    const body = response?.body;
+    if (body && typeof body.cancel === 'function') await body.cancel();
+  } catch {
+    // Discarding an unread body is best effort; it must not become a readiness error.
+  }
+}
+
+// Read at most maxChars from the response, cancelling the stream as soon as the
+// limit is crossed. A declared oversized Content-Length is rejected without
+// allocating the body at all.
+async function readResponseTextBounded(response, maxChars) {
+  const declared = Number.parseInt(response?.headers?.get?.('content-length') ?? '', 10);
+  if (Number.isFinite(declared) && declared > maxChars) {
+    await discardResponseBody(response);
+    return { tooLarge: true };
+  }
+  const body = response?.body;
+  if (!body || typeof body.getReader !== 'function') {
+    const text = await response.text();
+    return typeof text === 'string' && text.length <= maxChars ? { text } : { tooLarge: true };
+  }
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+      if (text.length > maxChars) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore cancel failures
+        }
+        return { tooLarge: true };
+      }
+    }
+    text += decoder.decode();
+    return text.length <= maxChars ? { text } : { tooLarge: true };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore release failures
+    }
+  }
+}
+
+function evaluateProbeBody(service, httpStatus, contentType, payload, bodyText) {
+  if (httpStatus === 401 || httpStatus === 403) return { ok: false, reason: 'unauthorized' };
+  if (httpStatus < 200 || httpStatus >= 300) return { ok: false, reason: 'http_error' };
+
+  if (service === 'libresearch') {
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      // SearXNG /config JSON: accept only known top-level markers.
+      const knownConfig = ['default_locale', 'engines', 'categories', 'server', 'brand'];
+      return knownConfig.some((key) => Object.hasOwn(payload, key))
+        ? { ok: true, reason: 'ok' }
+        : { ok: false, reason: 'unhealthy' };
+    }
+    if (typeof bodyText === 'string' && bodyText.trim().toUpperCase() === 'OK') return { ok: true, reason: 'ok' };
+    return { ok: false, reason: contentType.includes('text/html') ? 'non_json_response' : 'unhealthy' };
+  }
+
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { ok: false, reason: 'invalid_json' };
+
+  if (service === 'search2api') {
+    const message = typeof payload.message === 'string' ? payload.message : '';
+    return message.includes('Search-2api') || typeof payload.version === 'string' || Array.isArray(payload.data)
+      ? { ok: true, reason: 'ok' }
+      : { ok: false, reason: 'unhealthy' };
+  }
+  if (service === 'perplexity') {
+    return payload.status === 'healthy' || payload.ok === true
+      ? { ok: true, reason: 'ok' }
+      : { ok: false, reason: 'unhealthy' };
+  }
+  if (service === 'clawemail') {
+    return payload.ok === true || payload.status === 'ok' || payload.status === 'healthy'
+      ? { ok: true, reason: 'ok' }
+      : { ok: false, reason: 'unhealthy' };
+  }
+  if (service === 'icloud') {
+    if (payload.success === false || payload.ok === false) return { ok: false, reason: 'unhealthy' };
+    return payload.success === true || payload.ok === true || Array.isArray(payload.data)
+      ? { ok: true, reason: 'ok' }
+      : { ok: false, reason: 'invalid_json' };
+  }
+  if (service === 'cloudspace') {
+    if (payload.ok !== true) return { ok: false, reason: 'unhealthy' };
+    // CloudSpace exposes optional components explicitly. A deliberately disabled
+    // optional component must not fail readiness; an enabled-but-down one must.
+    if (payload.stratus && payload.stratus.enabled === true && payload.stratus.ok !== true) {
+      return { ok: false, reason: 'component_unhealthy' };
+    }
+    return { ok: true, reason: 'ok' };
+  }
+  return { ok: false, reason: 'invalid_json' };
+}
+
+async function probeReadinessService(name, target, { fetchImpl = fetch, timeoutMs, now = Date.now } = {}) {
+  const startedAt = now();
+  const checkedAt = new Date(now()).toISOString();
+  try {
+    const response = await fetchImpl(target.url, {
+      method: 'GET',
+      headers: target.headers ?? {},
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const latencyMs = Math.max(0, now() - startedAt);
+    const httpStatus = response.status;
+    const base = { enabled: true, httpStatus, checkedAt, latencyMs };
+
+    if (httpStatus === 401 || httpStatus === 403) {
+      await discardResponseBody(response);
+      return { ...base, ok: false, reason: 'unauthorized' };
+    }
+    if (httpStatus < 200 || httpStatus >= 300) {
+      await discardResponseBody(response);
+      return { ...base, ok: false, reason: 'http_error' };
+    }
+
+    const contentType = String(response?.headers?.get?.('content-type') ?? '').toLowerCase();
+    const responseKind = target.responseKind ?? 'json';
+    // A lock page / SPA fallback / cover returning 200 text/html is the classic
+    // false positive; discard its body and reject before reading it.
+    if (!contentTypeAllowed(responseKind, contentType)) {
+      await discardResponseBody(response);
+      return { ...base, ok: false, reason: 'non_json_response' };
+    }
+
+    const bounded = await readResponseTextBounded(response, READINESS_MAX_BODY_CHARS);
+    if (bounded.tooLarge) return { ...base, ok: false, reason: 'response_too_large' };
+    let payload = null;
+    if (contentType.includes('application/json')) {
+      try {
+        payload = JSON.parse(bounded.text);
+      } catch {
+        return { ...base, ok: false, reason: 'invalid_json' };
+      }
+    }
+    return { ...base, ...evaluateProbeBody(name, httpStatus, contentType, payload, bounded.text) };
+  } catch (error) {
+    return {
+      enabled: true,
+      ok: false,
+      reason: classifyProbeFailure(error),
+      checkedAt,
+      latencyMs: Math.max(0, now() - startedAt)
+    };
+  }
+}
+
+// Never throws: every failure is folded into `ok:false` so a readiness consumer
+// learns the truth without the process (PID1 or this Node process) dying.
+export async function collectReadiness({ env = process.env, fetchImpl = fetch, readFile, now = Date.now } = {}) {
+  const targets = buildReadinessTargets({ env });
+  const timeoutMs = readinessProbeTimeoutMs(env);
+  const checkedAt = new Date(now()).toISOString();
+  // Keep a stable key set/order for every deployment; disabled services are
+  // neutral (ok:null) and never make the aggregate fail.
+  const services = {};
+  for (const name of Object.keys(targets)) {
+    if (targets[name].kind === 'self') {
+      services[name] = { enabled: true, ok: true, reason: 'ok', checkedAt, latencyMs: 0 };
+    } else if (!targets[name].enabled) {
+      services[name] = { enabled: false, ok: null, reason: 'disabled' };
+    }
+  }
+
+  const enabledNames = Object.keys(targets).filter((name) => targets[name].enabled && targets[name].kind === 'http');
+  const entries = await Promise.all(
+    enabledNames.map(async (name) => {
+      if (name !== 'cloudspace') {
+        return [name, await probeReadinessService(name, targets[name], { fetchImpl, timeoutMs, now })];
+      }
+      // Probe and status-file read run concurrently so the whole /readyz stays
+      // bounded by one probe timeout, not the sum.
+      const [probe, restore] = await Promise.all([
+        probeReadinessService(name, targets[name], { fetchImpl, timeoutMs, now }),
+        readCloudspaceRestoreStatus({ env, readFile, timeoutMs })
+      ]);
+      const service = { ...probe, restore };
+      if (probe.ok && restore.requested && !restore.ok) {
+        service.ok = false;
+        service.reason = restore.reason;
+      }
+      return [name, service];
+    })
+  );
+  for (const [name, service] of entries) services[name] = service;
+
+  const ok = Object.values(services).every((service) => service.enabled !== true || service.ok === true);
+  return {
+    ok,
+    services,
+    stamps: { ...buildHealthStamps(env), generatedAt: checkedAt }
+  };
 }
 
 function buildMountedPath(req, keepBase = false) {
@@ -522,7 +1035,7 @@ async function proxyRequest(req, res, { baseUrl, pathAndQuery }) {
 }
 
 function registerGatewayProxy(app) {
-  if (!envEnabled('ENABLE_GATEWAY_PROXY')) return;
+  if (!mountEnabled('ENABLE_GATEWAY_PROXY')) return;
 
   const libresearchBaseUrl = normalizeBaseUrl(process.env.LIBRESEARCH_BASE_URL, 'http://127.0.0.1:8080');
   const search2apiBaseUrl = normalizeBaseUrl(process.env.SEARCH2API_BASE_URL, 'http://127.0.0.1:8000');
@@ -2268,6 +2781,43 @@ export function createApp(userConfig = {}) {
       ...(userDefaultParams ?? {})
     }
   };
+
+  // ---- P0-7 startup fail-closed checks (before any timer / listener exists) ----
+  // Explicitly enabling a gate without its secret must abort startup instead of
+  // silently serving anonymous traffic. Messages list variable NAMES only.
+  // Resolve undefined platform fields from the environment the same way server.js
+  // does, so direct createApp() callers cannot bypass the fail-closed check.
+  if (config.adminAuthEnabled === undefined) config.adminAuthEnabled = envEnabled('ADMIN_AUTH_ENABLED');
+  if (config.adminToken === undefined) config.adminToken = String(process.env.ADMIN_TOKEN ?? '');
+  const adminAuthState = resolveAdminAuthConfiguration({
+    adminAuthEnabled: config.adminAuthEnabled,
+    adminToken: config.adminToken
+  });
+  const siteGatePassword = String(config.siteGatePassword ?? process.env.SITE_GATE_PASSWORD ?? '');
+  const siteGateExplicitlyEnabled = Boolean(config.siteGateEnabled) || envEnabled('SITE_GATE_ENABLED');
+  if (siteGateExplicitlyEnabled && !siteGatePassword) {
+    const error = new Error(
+      'Refusing to start: SITE_GATE_ENABLED is on but SITE_GATE_PASSWORD is empty. ' +
+        'Set SITE_GATE_PASSWORD or turn SITE_GATE_ENABLED off. Variables: SITE_GATE_ENABLED, SITE_GATE_PASSWORD.'
+    );
+    error.name = 'SiteGateConfigurationError';
+    error.code = 'SITE_GATE_MISCONFIGURED';
+    error.variables = ['SITE_GATE_ENABLED', 'SITE_GATE_PASSWORD'];
+    error.missing = ['SITE_GATE_PASSWORD'];
+    throw error;
+  }
+  if (!adminAuthState.enabled) {
+    logEvent('warn', 'security', 'Admin auth is disabled: set ADMIN_AUTH_ENABLED=true and ADMIN_TOKEN to protect /admin and /api/admin/*', {
+      variables: ['ADMIN_AUTH_ENABLED', 'ADMIN_TOKEN']
+    });
+  }
+  if (!siteGatePassword) {
+    // Explicitly declared as off: this must never be read as "protected".
+    logEvent('warn', 'security', 'Site cover gate is disabled (SITE_GATE_PASSWORD not set)', {
+      gateState: 'disabled',
+      variables: ['SITE_GATE_PASSWORD', 'SITE_GATE_ENABLED']
+    });
+  }
   const sourceCache = new SourceCache();
   const monitoring = createMonitoringState();
 
@@ -2396,9 +2946,14 @@ export function createApp(userConfig = {}) {
   // Optional co-located mail service (clawemail) mount. When MOUNT_MAIL is on,
   // reverse-proxy /clawemail/* to the mail app on 127.0.0.1:MAIL_PORT, stripping the
   // /clawemail prefix. Mounted BEFORE express.json (mail app gets the raw request body
-  // untouched) and BEFORE siteGate (the mail app manages its own auth). Default OFF
-  // — fusion still deploys standalone with zero behavior change.
-  if (['true', '1', 'yes', 'on'].includes(String(process.env.MOUNT_MAIL ?? '').toLowerCase())) {
+  // untouched — including SSE at /clawemail/api/events) and BEFORE the parent siteGate
+  // (the mail app manages its own auth). Every path under the prefix is forwarded:
+  // /clawemail/ext/* (the Claw outbound gate lives in the mail app, not here),
+  // /clawemail/assets/* (static chunks must never be replaced by the cover HTML),
+  // and /clawemail/api/*. The FusionSearch ADMIN_TOKEN / admin cookie is deliberately
+  // NOT applied here; adding the parent cover would break the separate Claw outbound
+  // gate contract. Default OFF — fusion still deploys standalone unchanged.
+  if (mountEnabled('MOUNT_MAIL')) {
     const mailTarget = process.env.MAIL_UPSTREAM ?? `http://127.0.0.1:${process.env.MAIL_PORT ?? '3100'}`;
     app.use(
       createProxyMiddleware({
@@ -2418,7 +2973,7 @@ export function createApp(userConfig = {}) {
   // asset/API/redirect/lock paths under /cloudspace itself. Mounted BEFORE express.json (the
   // stack streams large request bodies + SSE and manages its own body parsing) and BEFORE
   // siteGate (it has its own access lock). Default OFF — fusion still deploys unchanged.
-  if (['true', '1', 'yes', 'on'].includes(String(process.env.MOUNT_SUBSTORE ?? '').toLowerCase())) {
+  if (mountEnabled('MOUNT_SUBSTORE')) {
     const cloudTarget = process.env.SUBSTORE_UPSTREAM ?? `http://127.0.0.1:${process.env.SUBSTORE_GATEWAY_PORT ?? '7861'}`;
     app.use(
       createProxyMiddleware({
@@ -2448,11 +3003,14 @@ export function createApp(userConfig = {}) {
 
   // Site-wide access gate (decoy cover page). When SITE_GATE_PASSWORD is set,
   // every browser-facing route is hidden behind a single access code; MCP
-  // (Bearer) traffic and /health stay open. Mounted before any other route so
-  // unauthenticated visitors only ever see the cover.
+  // (Bearer) traffic, /health and /readyz stay open, and /clawemail is exempt
+  // because its reverse proxy is mounted earlier. Mounted before any other route
+  // so unauthenticated visitors only ever see the cover. The gate reports state
+  // 'disabled' when no password is configured instead of pretending to protect.
   const siteGate = createSiteGate({
-    password: config.siteGatePassword ?? process.env.SITE_GATE_PASSWORD ?? '',
-    secret: config.sessionSecret || process.env.SESSION_SECRET || ''
+    password: siteGatePassword,
+    secret: config.sessionSecret || process.env.SESSION_SECRET || '',
+    enabled: siteGateExplicitlyEnabled
   });
   // ---- claw 海洋入口: 根 / 出三入口导航页(仅当 public/entry/ 存在时挂; fusion 独立部署无此目录、自动跳过) ----
   // 只对浏览器 GET(text/html)出入口页; 其余(带 token / API / 非 html)照常落到 siteGate。
@@ -4202,7 +4760,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         },
         instructions:
           `This endpoint exposes the "${profile}" FusionSearch MCP profile. ` +
-          'Use /mcp as the primary unified FusionSearch MCP entry. It combines five provider layers: LibreSearch, Search-2api, Grok/OpenAI-compatible, Tavily, and Firecrawl. ' +
+          'Use /mcp as the primary unified FusionSearch MCP entry. It combines eight provider layers: LibreSearch, Search-2api, Grok/OpenAI-compatible, Tavily, Firecrawl, Perplexity, Serper, and Exa. ' +
           'Preferred smart tools are "smart_research", "smart_fetch", and "fusion_status"; smart tools run the Fusion Orchestrator evidence pipeline with intent routing, evidence normalization, dedup/ranking, cross-checking, and synthesis. Provider tools are "web_search", "web_fetch", "web_map", "libre_search", "search2api_chat", and "fusion_research". Legacy fusionsearch_* and libresearch_* tools remain available for compatibility. ' +
           'POST initialize/call requests to / or /mcp (Streamable HTTP). If headers are inconvenient, /mcp/ApiKey=<token> is supported as a convenience shortcut. Legacy SSE clients connect to /sse (or /mcp/sse) and POST to /messages (or /mcp/messages) with the provided sessionId.'
       }
@@ -4313,7 +4871,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
   [...streamableRoutes, ...tokenizedStreamableRoutes].forEach(({ path }) => {
     if (path === '/') {
       app.get(path, (req, res, next) => {
-        if (envEnabled('ENABLE_GATEWAY_PROXY')) {
+        if (mountEnabled('ENABLE_GATEWAY_PROXY')) {
           next('route');
           return;
         }
@@ -4485,19 +5043,31 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     }
   });
 
+  // Liveness/version stamp, kept byte-compatible with the previous /health shape.
   app.get('/health', (_req, res) => {
-    const sha = (value, fallback) => /^[a-f0-9]{40}$/i.test(value ?? '') ? value.toLowerCase() : fallback;
-    const gitSha = sha(process.env.APP_GIT_SHA, 'dev');
-    const icloudHmeSha = sha(process.env.ICLOUD_HME_SHA, 'unknown');
-    const timestamp = process.env.APP_BUILT_AT ?? '';
-    const builtAt = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(timestamp) ? timestamp : 'unknown';
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ status: 'ok', build: {
-      gitSha, gitShortSha: gitSha.length === 40 ? gitSha.slice(0, 7) : gitSha,
-      icloudHmeSha, icloudHmeShortSha: icloudHmeSha.length === 40 ? icloudHmeSha.slice(0, 7) : icloudHmeSha,
-      builtAt
-    } });
+    res.json({ status: 'ok', build: buildHealthStamps() });
   });
+
+  // Public machine readiness. Always JSON (never the cover HTML), bounded probes
+  // for services that are actually enabled, 503 when any enabled service is not
+  // ready. It only reports; it never signals, restarts or exits anything.
+  app.get('/readyz', asyncHandler(async (_req, res) => {
+    let snapshot;
+    try {
+      snapshot = await collectReadiness({ env: process.env });
+    } catch {
+      // Defense in depth: an unexpected readiness bug must not take down the
+      // process (PID1 stays alive) — report not-ready instead.
+      snapshot = {
+        ok: false,
+        services: { fusion: { enabled: true, ok: false, reason: 'internal_error' } },
+        stamps: { ...buildHealthStamps(), generatedAt: new Date().toISOString() }
+      };
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(snapshot.ok ? 200 : 503).type('application/json').json(snapshot);
+  }));
 
   app.get('/status', (_req, res) => {
     res.json({
@@ -4513,6 +5083,10 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
       },
       mcpAuthEnabled: auth.mcpAuthEnabled,
       adminAuthEnabled: auth.adminAuthEnabled,
+      // Truthful gate state: 'disabled' must never be read as "protected".
+      siteGateEnabled: siteGate.enabled,
+      siteGateState: siteGate.state,
+      readyzEndpoint: '/readyz',
       sseEndpoint: '/api/search/stream'
     });
   });

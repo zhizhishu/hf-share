@@ -798,7 +798,16 @@ test('createProgressReporter disables itself quietly when a send times out', asy
     sendTimeoutMs: 25
   });
   const startedAt = Date.now();
-  await reporter.tick('hang');
+  // The mocked send never settles and therefore leaves no real handle behind, while the
+  // reporter's send timeout is deliberately unref'd (a progress tick must never keep a
+  // server process alive). Hold one ref'd handle for the awaited window only, so the
+  // unref'd send timeout can fire instead of the event loop draining mid-test.
+  const keepAlive = setInterval(() => {}, 1_000);
+  try {
+    await reporter.tick('hang');
+  } finally {
+    clearInterval(keepAlive);
+  }
   assert.ok(Date.now() - startedAt < 1000, 'a hung send must not stall the caller');
   assert.equal(reporter.disabled, true);
   await reporter.tick('ignored');
@@ -986,15 +995,24 @@ test('executeSmartResearch still succeeds when progress sends hang and the repor
   globalThis.fetch = mock.fetch;
   t.after(() => { globalThis.fetch = original; });
 
-  const result = await executeSmartResearch({
-    config: researchConfig(),
-    input: 'TypeScript narrowing type guard',
-    summarize: true,
-    strategy: 'fast',
-    timeoutMs: 3000,
-    progress,
-    healthStore: createProviderHealthStore()
-  });
+  // Same fixture constraint as above: the hanging send holds no handle and the reporter's
+  // send timeout is unref'd, so keep the loop alive with one ref'd handle for the awaited
+  // research call only (cleared in finally) instead of widening any timeout.
+  const keepAlive = setInterval(() => {}, 1_000);
+  let result;
+  try {
+    result = await executeSmartResearch({
+      config: researchConfig(),
+      input: 'TypeScript narrowing type guard',
+      summarize: true,
+      strategy: 'fast',
+      timeoutMs: 3000,
+      progress,
+      healthStore: createProviderHealthStore()
+    });
+  } finally {
+    clearInterval(keepAlive);
+  }
   assert.equal(result.answer, 'answer despite broken progress');
   assert.equal(result.ok, true);
   assert.ok(sendAttempts >= 1);

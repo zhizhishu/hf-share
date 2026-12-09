@@ -1,7 +1,38 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { logEvent } from './logger.js';
 
 const COOKIE_NAME = 'fusionsearch_admin';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+// P0-7 fail-closed contract: the admin surface is either explicitly disabled,
+// fully configured, or misconfigured. A misconfigured gate never authenticates
+// anybody and never falls through to the open (disabled) branch.
+export const ADMIN_AUTH_VARIABLE_NAMES = Object.freeze(['ADMIN_AUTH_ENABLED', 'ADMIN_TOKEN']);
+
+export function adminAuthConfigurationError() {
+  const error = new Error(
+    'Refusing to start: ADMIN_AUTH_ENABLED is on but ADMIN_TOKEN is empty. ' +
+      'Set ADMIN_TOKEN or turn ADMIN_AUTH_ENABLED off. Variables: ADMIN_AUTH_ENABLED, ADMIN_TOKEN.'
+  );
+  error.name = 'AdminAuthConfigurationError';
+  error.code = 'ADMIN_AUTH_MISCONFIGURED';
+  error.variables = [...ADMIN_AUTH_VARIABLE_NAMES];
+  error.missing = ['ADMIN_TOKEN'];
+  return error;
+}
+
+// Returns the resolved admin gate state without ever echoing a token value.
+// Throws when the caller explicitly asked for admin auth but supplied no token.
+export function resolveAdminAuthConfiguration({ adminAuthEnabled = false, adminToken = '' } = {}) {
+  const enabled = Boolean(adminAuthEnabled);
+  const token = String(adminToken ?? '');
+  if (enabled && !token.trim()) throw adminAuthConfigurationError();
+  return {
+    enabled,
+    // The token is deliberately not returned; callers pass the raw value to createAuth.
+    tokenConfigured: token.trim().length > 0
+  };
+}
 
 function safeEqual(left = '', right = '') {
   const leftBuffer = Buffer.from(left);
@@ -96,34 +127,62 @@ export function createAuth({
   mcpAuthToken = ''
 } = {}) {
   let state = {};
+  let warnedMissingToken = false;
 
   const update = (next = {}) => {
     const nextAdminToken = String(next.adminToken ?? '');
+    const adminRequested = Boolean(next.adminAuthEnabled);
     state = {
-      adminEnabled: Boolean(next.adminAuthEnabled && nextAdminToken),
+      // Keep the gate on even when the token is missing: fail closed, never fail open.
+      adminEnabled: adminRequested,
+      adminTokenMissing: adminRequested && !nextAdminToken.trim(),
       adminToken: nextAdminToken,
       secret: String(next.sessionSecret || nextAdminToken || randomBytes(32).toString('base64url')),
       mcpEnabled: Boolean(next.mcpAuthToken),
       mcpAuthToken: String(next.mcpAuthToken ?? '')
     };
+    if (!state.adminTokenMissing) {
+      warnedMissingToken = false;
+    } else if (!warnedMissingToken) {
+      warnedMissingToken = true;
+      // Standalone createAuth() callers (outside createApp's startup throw) still
+      // get an explicit variable-name-only warning, never a token value.
+      logEvent(
+        'warn',
+        'security',
+        'Admin auth is enabled but ADMIN_TOKEN is empty; every admin request is refused (fail-closed). Variables: ADMIN_AUTH_ENABLED, ADMIN_TOKEN.'
+      );
+    }
   };
 
   update({ adminAuthEnabled, adminToken, sessionSecret, mcpAuthToken });
 
   const isAdminAuthenticated = (req) => {
     if (!state.adminEnabled) return true;
+    if (state.adminTokenMissing) return false;
     const cookies = parseCookies(req.headers.cookie);
     return verifySessionCookie(cookies[COOKIE_NAME], state.secret);
   };
 
   const verifyAdminToken = (token) => {
     if (!state.adminEnabled) return true;
+    // An empty configured token must never satisfy an empty supplied token.
+    if (state.adminTokenMissing) return false;
     return safeEqual(String(token ?? ''), state.adminToken);
   };
 
   const requireAdmin = (req, res, next) => {
     if (isAdminAuthenticated(req)) {
       next();
+      return;
+    }
+    if (state.adminTokenMissing) {
+      res.status(503).json({
+        error: {
+          code: 'ADMIN_AUTH_MISCONFIGURED',
+          message: '管理鉴权配置不完整（ADMIN_TOKEN 为空），已按关闭状态拒绝所有管理请求'
+        }
+      });
       return;
     }
     res.status(401).json({
@@ -159,6 +218,16 @@ export function createAuth({
       return;
     }
 
+    if (state.adminTokenMissing) {
+      res.status(503).json({
+        error: {
+          code: 'ADMIN_AUTH_MISCONFIGURED',
+          message: '管理鉴权配置不完整（ADMIN_TOKEN 为空），登录已关闭'
+        }
+      });
+      return;
+    }
+
     const token = String(req.body?.token ?? '');
     if (!verifyAdminToken(token)) {
       res.status(401).json({
@@ -189,6 +258,10 @@ export function createAuth({
     },
     get mcpAuthEnabled() {
       return state.mcpEnabled;
+    },
+    // Internal diagnostics only (never serialized into a public response).
+    get adminTokenMissing() {
+      return Boolean(state.adminTokenMissing);
     },
     sessionInfo,
     verifyAdminToken,
