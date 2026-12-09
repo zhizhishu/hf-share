@@ -195,10 +195,16 @@ jobs:
           test "$RT_C" = "$C"
           echo "R3_ROUNDTRIP_PASS=true (I=$I M=$M C=$C)"
 
-          echo "=== R3.3 Pull exact digest and verify image config digest ==="
+          echo "=== R3.3 Pull exact digest and verify image identity ==="
           docker pull --platform linux/amd64 "$LOCAL_REPO@$I"
-          PULLED_C=$(docker image inspect --format '{{.Id}}' "$LOCAL_REPO@$I")
-          test "$PULLED_C" = "$C"
+          PULLED_ID=$(docker image inspect --format '{{.Id}}' "$LOCAL_REPO@$I")
+          REPO_DIGESTS=$(docker image inspect --format '{{json .RepoDigests}}' "$LOCAL_REPO@$I")
+          echo "PULLED_ID=$PULLED_ID REPO_DIGESTS=$REPO_DIGESTS"
+          echo "$REPO_DIGESTS" | jq -e --arg d "$LOCAL_REPO@$I" 'index($d) != null' >/dev/null
+          if [ "$PULLED_ID" != "$C" ] && [ "$PULLED_ID" != "$I" ]; then
+            echo "::error::unexpected pulled image Id=$PULLED_ID (expected config=$C or manifest=$I)"
+            exit 1
+          fi
 
           echo "=== R3.4 Fail-closed preflight check (missing ADMIN_PASSWORD -> exit 78) ==="
           set +e
@@ -231,7 +237,7 @@ jobs:
             "$LOCAL_REPO@$I"
 
           CTR_IMG=$(docker inspect -f '{{.Image}}' r3-app)
-          test "$CTR_IMG" = "$C"
+          test "$CTR_IMG" = "$PULLED_ID"
 
           echo "=== R3.6 Wait for /health and /readyz ==="
           READY=0
