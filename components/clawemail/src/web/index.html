@@ -2,16 +2,19 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <!-- 纸面主题：styles/index.css 同时定义亮/暗两套 mail token，shell 开关通过 html.dark 切换
+         （i18n.tsx 的 PrefsProvider 负责）；这里只如实声明浏览器控件与浏览器外框的颜色。 -->
     <meta name="color-scheme" content="light dark" />
+    <!-- theme-color 取 mail-paper 的实际值：亮 #ffffff / 暗 #17181c。
+         注：手动切主题（html.dark）不会改变 prefers-color-scheme，浏览器外框颜色只在跟随系统时同步；
+         如需跟随手动开关，由 shell 在 PrefsProvider 里同步更新本 meta（不在本文件职责内）。 -->
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#17181c" media="(prefers-color-scheme: dark)" />
+    <!-- 字体：只用系统字体栈（styles/index.css 的 html/body 规则），不加载 Google Fonts /
+         Inter / JetBrains Mono，首屏离线可读且无第三方请求。 -->
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/favicon.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
-      rel="stylesheet"
-    />
     <title>claw. · 邮箱控制台</title>
   </head>
   <body>

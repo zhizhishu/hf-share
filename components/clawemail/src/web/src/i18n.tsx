@@ -5,6 +5,7 @@ import {
   useState,
   type ReactNode
 } from "react";
+import { IconMoon, IconSun } from "./components/MailIcons";
 
 export type Lang = "en" | "zh";
 export type Theme = "dark" | "light";
@@ -96,6 +97,35 @@ const EN: Dict = {
   "rail.admin": "admin",
   "rail.logout": "logout",
 
+  // shell (paper shell rewrite)
+  "shell.sidebar": "mailbox sidebar",
+  "shell.nav": "main views",
+  "shell.sources": "sources",
+  "shell.aliases": "aliases",
+  "shell.create": "new mailbox / alias",
+  "shell.manage": "manage source",
+  "shell.settings": "settings",
+  "shell.docs": "API docs",
+  "shell.openMenu": "open menu",
+  "shell.moreAliases": "+{n} more",
+  "source.type.claw": "claw",
+  "source.type.php": "php",
+  "source.type.cf": "cf",
+  "source.type.icloud": "icloud",
+  "otp.copy": "copy",
+  "otp.copied": "copied",
+  "otp.copyHint": "copy the verification code",
+  "list.pane": "mail list",
+  "list.loading": "loading…",
+  "list.loadMore": "load older mail",
+  "list.resize": "resize mail list",
+  "list.resizeHint": "drag to resize · double-click to reset",
+  "list.unreadHint": "not opened in this console yet",
+  "reader.back": "back to list",
+  "view.settings.eyebrow": "config",
+  "view.settings.title": "Settings",
+  "view.settings.subtitle": "Egress · credentials · access · AI",
+
   // toolbar
   "toolbar.selectMailbox": "— all mailboxes —",
   "toolbar.compose": "compose",
@@ -144,6 +174,8 @@ const EN: Dict = {
   "inbox.list.empty.body":
     "No messages yet. New mail arrives via the realtime channel.",
   "inbox.list.noMailbox": "all mailboxes",
+  "inbox.search.placeholder": "search mail…",
+  "search.scope.local": "scope: loaded mail only",
   "inbox.list.count.one": "{n} msg",
   "inbox.list.count.other": "{n} msgs",
   "inbox.subject.empty": "(no subject)",
@@ -151,6 +183,7 @@ const EN: Dict = {
   "inbox.empty.hint": "↑ ↓ navigate · enter to open",
   "inbox.detail.thread": "thread",
   "inbox.detail.attachments": "attachments",
+  "inbox.detail.body": "email body",
   "inbox.detail.from": "from",
   "inbox.detail.to": "to",
   "inbox.detail.at": "at",
@@ -322,6 +355,35 @@ const ZH: Dict = {
   "rail.admin": "管理员",
   "rail.logout": "退出",
 
+  // 壳层（纸面改版）
+  "shell.sidebar": "邮箱侧栏",
+  "shell.nav": "主视图",
+  "shell.sources": "来源",
+  "shell.aliases": "别名",
+  "shell.create": "新建邮箱 / 别名",
+  "shell.manage": "管理来源",
+  "shell.settings": "设置",
+  "shell.docs": "API 文档",
+  "shell.openMenu": "打开菜单",
+  "shell.moreAliases": "还有 {n} 个",
+  "source.type.claw": "claw",
+  "source.type.php": "php",
+  "source.type.cf": "cf",
+  "source.type.icloud": "icloud",
+  "otp.copy": "复制",
+  "otp.copied": "已复制",
+  "otp.copyHint": "复制验证码",
+  "list.pane": "邮件列表",
+  "list.loading": "加载中…",
+  "list.loadMore": "加载更早的邮件",
+  "list.resize": "调整邮件列表宽度",
+  "list.resizeHint": "拖拽调整列宽，双击恢复默认宽度",
+  "list.unreadHint": "本次会话尚未打开",
+  "reader.back": "返回列表",
+  "view.settings.eyebrow": "配置",
+  "view.settings.title": "设置",
+  "view.settings.subtitle": "对外出口 · 凭据 · 访问控制 · AI 助手",
+
   "toolbar.selectMailbox": "— 全部邮箱 —",
   "toolbar.compose": "写信",
   "toolbar.sync": "同步",
@@ -365,6 +427,8 @@ const ZH: Dict = {
   "inbox.list.empty.head": "悄无声息。",
   "inbox.list.empty.body": "暂无邮件，新邮件会通过实时通道自动到达。",
   "inbox.list.noMailbox": "全部邮箱",
+  "inbox.search.placeholder": "搜索邮件…",
+  "search.scope.local": "范围：仅已加载邮件",
   "inbox.list.count.one": "{n} 封",
   "inbox.list.count.other": "{n} 封",
   "inbox.subject.empty": "（无主题）",
@@ -372,6 +436,7 @@ const ZH: Dict = {
   "inbox.empty.hint": "↑ ↓ 切换 · 回车打开",
   "inbox.detail.thread": "会话",
   "inbox.detail.attachments": "含附件",
+  "inbox.detail.body": "邮件正文",
   "inbox.detail.from": "来自",
   "inbox.detail.to": "送达",
   "inbox.detail.at": "时间",
@@ -485,8 +550,12 @@ function readLang(): Lang {
 }
 
 function readTheme(): Theme {
-  // 只做浅色（用户硬要求，2026-10-31）：忽略历史上存过的 dark。
-  return "light";
+  // Product default stays light (the documented「只做浅色」preference); dark is opt-in via
+  // the shell toggle and remembered per browser. The three-plane --mail-* tokens carry
+  // both themes, so switching never needs a rebuild.
+  if (typeof localStorage === "undefined") return "light";
+  const saved = localStorage.getItem("theme");
+  return saved === "dark" ? "dark" : "light";
 }
 
 function format(template: string, vars?: Record<string, string | number>): string {
@@ -506,9 +575,11 @@ export function PrefsProvider({ children }: { children: ReactNode }) {
   }, [lang]);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = "light";
-    document.documentElement.style.colorScheme = "light";
-    try { localStorage.setItem("theme", "light"); } catch { /* 隐私模式忽略 */ }
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    root.classList.toggle("dark", theme === "dark");
+    root.style.colorScheme = theme;
+    try { localStorage.setItem("theme", theme); } catch { /* 隐私模式忽略 */ }
   }, [theme]);
 
   function setLang(next: Lang) {
@@ -527,7 +598,7 @@ export function PrefsProvider({ children }: { children: ReactNode }) {
     toggleLang: () => setLang(lang === "en" ? "zh" : "en"),
     theme,
     setTheme: setThemeState,
-    toggleTheme: () => setThemeState("light"),
+    toggleTheme: () => setThemeState(theme === "dark" ? "light" : "dark"),
     t
   };
 
@@ -550,7 +621,7 @@ export function plural(
 }
 
 export function PrefsBar({ variant = "rail" }: { variant?: "rail" | "login" }) {
-  const { lang, toggleLang, t } = usePrefs();
+  const { lang, toggleLang, theme, toggleTheme, t } = usePrefs();
   return (
     <div className={`prefs-bar prefs-bar-${variant}`}>
       <button
@@ -563,6 +634,16 @@ export function PrefsBar({ variant = "rail" }: { variant?: "rail" | "login" }) {
         <span className={`lang-slot ${lang === "en" ? "on" : ""}`}>EN</span>
         <span className="lang-slot-divider">/</span>
         <span className={`lang-slot ${lang === "zh" ? "on" : ""}`}>中</span>
+      </button>
+      <button
+        type="button"
+        className={`pref-btn theme-btn ${theme}`}
+        onClick={toggleTheme}
+        title={theme === "dark" ? t("pref.theme.toggleToLight") : t("pref.theme.toggleToDark")}
+        aria-label={theme === "dark" ? t("pref.theme.toggleToLight") : t("pref.theme.toggleToDark")}
+        aria-pressed={theme === "dark"}
+      >
+        {theme === "dark" ? <IconSun /> : <IconMoon />}
       </button>
     </div>
   );

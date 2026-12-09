@@ -1,0 +1,782 @@
+/* Modified from WaftMail (Apache-2.0, 4d276588a055c15fb44a256f1a5af974dc8d05ea); changes:
+   - brand prefixes renamed one-to-one, nothing else: --waftmail-* -> --mail-* and every
+     .waftmail-* class / @keyframes waftmail-* name -> .mail-* / mail-* (no upstream product
+     branding survives in shipped CSS or markup)
+   - every dark rule now matches both `:root.dark` and `:root[data-theme="dark"]`, because the
+     ClawEmail PrefsProvider writes data-theme while the ported store writes both signals
+   - all 579 source lines are otherwise retained verbatim, including the inert
+     [data-window-platform] / [data-tauri-drag-region] desktop branches, so the original
+     cascade order, glass recipes, scrollbar geometry and keyframes are unchanged
+   Source: reference/clawemail/WaftMail/src/styles/index.css:1-579 (read-only). */
+
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+  /* Plane 1: the measured ref-01 rail (#EFF1F5). The reference screenshot is an opaque
+     sidebar, so the shell does not paint a strong glass layer behind the folder list. */
+  --mail-sidebar: #eff1f5;
+  /* Plane 2: Calm Warm Mineral List Canvas */
+  --mail-list-bg: #f6f7f9;
+  --mail-bg: #f6f7f9;
+  /* Plane 3: Crisp Paper Reading Surface */
+  --mail-paper: #ffffff;
+  --mail-surface: #ffffff;
+  --mail-surface-elevated: #ffffff;
+  --mail-modal-bg: #f8f9fb;
+  --mail-card-raised: #ffffff;
+  --mail-card-raised-hover: #fcfcfd;
+  --mail-card-raised-shadow: 0 1px 2px rgba(15, 18, 28, 0.045),
+    0 0 0 0.5px rgba(15, 18, 28, 0.075);
+  --mail-glass: rgba(255, 255, 255, 0.84);
+
+  /* Hairlines & surfaces */
+  --mail-border: rgba(15, 18, 28, 0.068);
+  --mail-border-subtle: rgba(15, 18, 28, 0.04);
+  --mail-border-strong: rgba(15, 18, 28, 0.12);
+  --mail-scroll-thumb: rgba(15, 18, 28, 0.2);
+  --mail-scroll-thumb-hover: rgba(15, 18, 28, 0.36);
+
+  /* Tactile floating selection card */
+  --mail-row-active-bg: #ffffff;
+  --mail-row-active-shadow: 0 1px 2px rgba(15, 18, 28, 0.05),
+    0 0 0 0.5px rgba(15, 18, 28, 0.075);
+
+  /* Typography */
+  --mail-ink: #18181c;
+  --mail-ink-2: #585963;
+  --mail-ink-3: #8c8d96;
+
+  /* Interactive washes & semantic accents */
+  --mail-wash: rgba(15, 18, 28, 0.042);
+  --mail-wash-strong: rgba(15, 18, 28, 0.072);
+  --mail-accent: #2563eb;
+  --mail-accent-text: #1d4ed8;
+  --mail-accent-soft: rgba(37, 99, 235, 0.095);
+  --mail-amber: #d97706;
+  --mail-green: #16a34a;
+  --mail-red: #dc2626;
+
+  /* Shadows */
+  --mail-shadow-sm: 0 1px 2px rgba(15, 18, 28, 0.04),
+    0 0 0 0.5px rgba(15, 18, 28, 0.055);
+  --mail-shadow-md: 0 8px 24px rgba(15, 18, 28, 0.08),
+    0 0 0 0.5px rgba(15, 18, 28, 0.06);
+  --mail-shadow-lg: 0 20px 48px rgba(15, 18, 28, 0.14),
+    0 0 0 0.5px rgba(15, 18, 28, 0.08);
+  --mail-modal-shadow: 0 0 0 0.5px rgba(15, 18, 28, 0.08),
+    0 24px 64px rgba(15, 18, 28, 0.18),
+    0 4px 16px rgba(15, 18, 28, 0.06);
+  --mail-liquid-bg: rgba(255, 255, 255, 0.76);
+  --mail-liquid-border: rgba(15, 18, 28, 0.085);
+  --mail-liquid-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 1px 3px rgba(15, 18, 28, 0.06),
+    0 4px 12px rgba(15, 18, 28, 0.04);
+  --mail-liquid-hover: rgba(15, 18, 28, 0.06);
+  --mail-keycap-bg: #e9ecf2;
+  --mail-settings-sidebar: rgba(244, 245, 248, 0.88);
+  --mail-settings-bg: #f5f5f7;
+  --mail-settings-card: #ffffff;
+  --mail-settings-card-shadow: 0 1px 2px rgba(15, 18, 28, 0.035),
+    0 0 0 0.5px rgba(15, 18, 28, 0.06);
+  --mail-settings-nav-active: rgba(15, 18, 28, 0.075);
+  --mail-settings-control: rgba(15, 18, 28, 0.055);
+  --mail-settings-control-hover: rgba(15, 18, 28, 0.09);
+  --mail-menu-bg: rgba(255, 255, 255, 0.88);
+  --mail-menu-shadow: 0 0 0 0.5px rgba(15, 18, 28, 0.085),
+    0 16px 38px rgba(15, 18, 28, 0.14),
+    0 4px 12px rgba(15, 18, 28, 0.06);
+}
+
+:root.dark,
+:root[data-theme="dark"] {
+  /* ref-02 measured the dark rail at #1D1F24 (opaque, not glass). */
+  --mail-sidebar: #1d1f24;
+  --mail-list-bg: #121316;
+  --mail-bg: #121316;
+  --mail-paper: #17181c;
+  --mail-surface: #1b1d22;
+  --mail-surface-elevated: #202229;
+  --mail-modal-bg: #181a1f;
+  --mail-card-raised: rgba(255, 255, 255, 0.048);
+  --mail-card-raised-hover: rgba(255, 255, 255, 0.088);
+  --mail-card-raised-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.075),
+    0 1px 2px rgba(0, 0, 0, 0.24);
+  --mail-glass: rgba(24, 26, 32, 0.80);
+
+  --mail-border: rgba(255, 255, 255, 0.065);
+  --mail-border-subtle: rgba(255, 255, 255, 0.038);
+  --mail-border-strong: rgba(255, 255, 255, 0.12);
+  --mail-scroll-thumb: rgba(255, 255, 255, 0.2);
+  --mail-scroll-thumb-hover: rgba(255, 255, 255, 0.34);
+
+  --mail-row-active-bg: #22242c;
+  --mail-row-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.065),
+    0 1px 2px rgba(0, 0, 0, 0.32);
+
+  --mail-ink: #eceef2;
+  --mail-ink-2: #9a9da8;
+  --mail-ink-3: #636773;
+
+  --mail-wash: rgba(255, 255, 255, 0.05);
+  --mail-wash-strong: rgba(255, 255, 255, 0.088);
+  --mail-accent: #3b82f6;
+  --mail-accent-text: #7cb3ff;
+  --mail-accent-soft: rgba(59, 130, 246, 0.14);
+  --mail-amber: #f59e0b;
+  --mail-green: #34d399;
+  --mail-red: #f87171;
+
+  --mail-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.22),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.06);
+  --mail-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.40),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  --mail-shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.54),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  --mail-modal-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.09),
+    0 24px 64px rgba(0, 0, 0, 0.62),
+    0 4px 16px rgba(0, 0, 0, 0.28);
+  --mail-liquid-bg: rgba(44, 46, 54, 0.64);
+  --mail-liquid-border: rgba(255, 255, 255, 0.13);
+  --mail-liquid-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 2px 8px rgba(0, 0, 0, 0.34),
+    0 1px 2px rgba(0, 0, 0, 0.24);
+  --mail-liquid-hover: rgba(255, 255, 255, 0.11);
+  --mail-keycap-bg: #393d49;
+  --mail-settings-sidebar: rgba(28, 29, 34, 0.88);
+  --mail-settings-bg: #16171b;
+  --mail-settings-card: #202127;
+  --mail-settings-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    0 1px 3px rgba(0, 0, 0, 0.28);
+  --mail-settings-nav-active: rgba(255, 255, 255, 0.105);
+  --mail-settings-control: rgba(255, 255, 255, 0.085);
+  --mail-settings-control-hover: rgba(255, 255, 255, 0.13);
+  --mail-menu-bg: rgba(34, 36, 43, 0.88);
+  --mail-menu-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.11),
+    0 20px 44px rgba(0, 0, 0, 0.56),
+    0 4px 12px rgba(0, 0, 0, 0.28);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+  color: var(--mail-ink);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  text-autospace: normal;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+/* The macOS window buttons sit over the first row. The other desktops have a separate title bar. */
+.mail-sidebar-header {
+  grid-template: ". toggle" 52px "account account" auto / minmax(0, 1fr) auto;
+}
+
+.mail-sidebar-header[data-collapsed="true"] {
+  grid-template: "." 52px "toggle" 32px "." 8px "account" auto / minmax(0, 1fr);
+}
+
+:root:is([data-window-platform="windows"], [data-window-platform="linux"]) .mail-sidebar-header {
+  grid-template: "account toggle" 52px / minmax(0, 1fr) auto;
+  reading-flow: grid-rows;
+  column-gap: 4px;
+  padding-bottom: 0;
+}
+
+:root:is([data-window-platform="windows"], [data-window-platform="linux"]) .mail-sidebar-header[data-collapsed="true"] {
+  grid-template: "toggle" 52px "account" auto / minmax(0, 1fr);
+  padding-bottom: 8px;
+}
+
+:root[data-window-platform="windows"] {
+  color-scheme: light;
+  --mail-window-surface: var(--mail-windows-light);
+  --mail-sidebar: var(--mail-window-surface);
+  --mail-list-bg: var(--mail-window-surface);
+  --mail-bg: var(--mail-window-surface);
+  --mail-paper: var(--mail-window-surface);
+  --mail-row-active-bg: #eaf0fc;
+}
+
+:root[data-window-platform="windows"].dark,
+:root[data-window-platform="windows"][data-theme="dark"] {
+  color-scheme: dark;
+  --mail-window-surface: var(--mail-windows-dark);
+  --mail-row-active-bg: #22242c;
+}
+
+:root[data-window-platform="windows"],
+:root[data-window-platform="windows"] :is(body, #root, [data-tauri-drag-region]) {
+  background-color: var(--mail-window-surface);
+}
+
+:root[data-window-platform="windows"] [data-tauri-drag-region] {
+  transition-property: border-color;
+}
+
+:root[data-window-platform="windows"] [data-tauri-drag-region].mail-glass {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* An opaque canvas keeps the sidebar readable on Linux desktops without a compositor. */
+:root[data-window-platform="linux"] {
+  color-scheme: light;
+  --mail-sidebar: #eff1f5;
+}
+
+:root[data-window-platform="linux"].dark,
+:root[data-window-platform="linux"][data-theme="dark"] {
+  color-scheme: dark;
+  --mail-sidebar: #1d1f24;
+}
+
+:root[data-window-platform="linux"],
+:root[data-window-platform="linux"] :is(body, #root) {
+  background-color: var(--mail-bg);
+}
+
+.mail-selectable {
+  user-select: text;
+}
+
+html:lang(zh-Hant) :is(body, #root) {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC",
+    "Microsoft JhengHei", "Noto Sans CJK TC", "Segoe UI", sans-serif;
+}
+
+html:lang(ja) :is(body, #root) {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Hiragino Sans",
+    "Yu Gothic UI", "Noto Sans CJK JP", "Segoe UI", sans-serif;
+}
+
+/* While a pane divider is dragged, mail frames must not capture the pointer. */
+body.mail-resizing iframe {
+  pointer-events: none;
+}
+
+.mail-glass {
+  background: var(--mail-glass);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+}
+
+.dark .mail-flow-actions,
+[data-theme="dark"] .mail-flow-actions {
+  --mail-ink-2: var(--mail-ink);
+}
+
+.mail-liquid-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  border-radius: 9999px;
+  background: var(--mail-liquid-bg);
+  border: 0.5px solid var(--mail-liquid-border);
+  box-shadow: var(--mail-liquid-shadow);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+}
+
+.mail-liquid-seg {
+  height: 31px;
+  min-width: 34px;
+  padding: 0 9px;
+  border-radius: 9999px;
+  color: var(--mail-ink-2);
+  transition: background-color 120ms ease,
+    color 120ms ease,
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.mail-liquid-seg:hover:not(:disabled) {
+  background: var(--mail-liquid-hover);
+  color: var(--mail-ink);
+}
+
+/* A toggle that is on (e.g. translation) shows it by turning the icon blue, with no fill. */
+.mail-liquid-seg[data-active],
+.mail-liquid-seg[data-active]:hover:not(:disabled) {
+  color: var(--mail-accent);
+}
+
+.mail-liquid-divider {
+  width: 0.5px;
+  height: 15px;
+  background: var(--mail-border-strong);
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+.mail-dropdown-menu {
+  background: var(--mail-menu-bg);
+  box-shadow: var(--mail-menu-shadow);
+  backdrop-filter: blur(28px) saturate(185%);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  transform-origin: var(--radix-dropdown-menu-content-transform-origin, top right);
+  will-change: transform, opacity;
+}
+
+.mail-reader-menu {
+  --mail-menu-bg: var(--mail-surface-elevated);
+}
+
+.mail-dropdown-menu[data-state="open"] {
+  animation: mail-pop-in 160ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.mail-dropdown-menu[data-state="closed"] {
+  animation: mail-pop-out 110ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.mail-reading-column:has([data-mail-wide]) {
+  max-width: none;
+}
+
+@media (forced-colors: none) {
+  .mail-mail-scroll {
+    appearance: none;
+    background: transparent;
+  }
+
+  .mail-mail-scroll::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--mail-wash-strong);
+  }
+
+  .mail-mail-scroll::-webkit-slider-thumb {
+    appearance: none;
+    width: 32px;
+    height: 8px;
+    margin-top: -2px;
+    border-radius: 999px;
+    background: var(--mail-scroll-thumb-hover);
+  }
+}
+
+/* The thumb is always drawn. Showing it only while the pointer was over the pane relied on
+   the web view repainting the scrollbar when the pane's hover state changed, which WebView2
+   and WebKit do only once the scrollbar itself is touched or scrolled. The whole 10px strip
+   is the grab area; a transparent border keeps the visible thumb slim, and it widens while
+   the pointer is on the strip. */
+.mail-scroll::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.mail-scroll::-webkit-scrollbar-track,
+.mail-scroll::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.mail-scroll::-webkit-scrollbar-thumb {
+  min-height: 32px;
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+  background-color: var(--mail-scroll-thumb);
+}
+
+.mail-scroll::-webkit-scrollbar-thumb:hover,
+.mail-scroll::-webkit-scrollbar-thumb:active {
+  border-width: 2px;
+  background-color: var(--mail-scroll-thumb-hover);
+}
+
+.press-scale {
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.press-scale:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Origin-aware Radix Popover / ContextMenu / Tooltip animations */
+@keyframes mail-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.95) translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes mail-pop-out {
+  from {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.96) translateY(-1px);
+  }
+}
+
+.mail-popover-content {
+  transform-origin: var(--radix-popover-content-transform-origin, center top);
+  will-change: transform, opacity;
+}
+
+.mail-popover-content[data-state="open"] {
+  animation: mail-pop-in 170ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.mail-popover-content[data-state="closed"] {
+  animation: mail-pop-out 120ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.mail-context-content {
+  transform-origin: var(--radix-context-menu-content-transform-origin, top left);
+  will-change: transform, opacity;
+}
+
+.mail-context-content[data-state="open"] {
+  animation: mail-pop-in 160ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.mail-context-content[data-state="closed"] {
+  animation: mail-pop-out 110ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.mail-tooltip-content {
+  transform-origin: var(--radix-tooltip-content-transform-origin, bottom center);
+  will-change: transform, opacity;
+}
+
+.mail-tooltip-content[data-state="delayed-open"],
+.mail-tooltip-content[data-state="instant-open"] {
+  animation: mail-pop-in 140ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.mail-tooltip-content[data-state="closed"] {
+  animation: mail-pop-out 100ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Apple-style Switch spring */
+.mail-switch-thumb {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* TipTap ProseMirror composer styling */
+.tiptap.ProseMirror {
+  outline: none;
+  min-height: 240px;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--mail-ink);
+  user-select: text;
+}
+
+.tiptap.ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: var(--mail-ink-3);
+  pointer-events: none;
+  height: 0;
+}
+
+.tiptap.ProseMirror blockquote {
+  border-left: 2.5px solid var(--mail-border-strong);
+  padding-left: 12px;
+  color: var(--mail-ink-2);
+  margin: 8px 0;
+}
+
+.tiptap.ProseMirror ul {
+  list-style: disc;
+  padding-left: 20px;
+}
+
+.tiptap.ProseMirror ol {
+  list-style: decimal;
+  padding-left: 20px;
+}
+
+.tiptap.ProseMirror a {
+  color: var(--mail-accent-text);
+  text-decoration: underline;
+}
+
+/* Welcome scene: the one control on it. Sized in em so it scales with the scene. */
+.mail-intro-enter {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  height: 3.05em;
+  padding: 0 2.1em;
+  border: 0;
+  border-radius: 999px;
+  font-family: inherit;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.1em;
+  text-indent: 0.1em;
+  white-space: nowrap;
+  color: var(--intro-button-text, #0a4fe6);
+  background: linear-gradient(#ffffff, #edf3ff);
+  box-shadow: 0 12px 30px rgba(0, 18, 100, 0.34),
+    0 2px 6px rgba(0, 18, 100, 0.18),
+    inset 0 1px 0 #ffffff;
+  cursor: default;
+  outline: none;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, calc(-50% + 12px));
+  transition: opacity 520ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 520ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 200ms ease;
+}
+
+.mail-intro-enter[data-state="shown"] {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(-50%, -50%);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mail-intro-enter[data-state="shown"]:hover {
+    transform: translate(-50%, calc(-50% - 2px));
+    box-shadow: 0 18px 40px rgba(0, 18, 100, 0.4),
+      0 3px 8px rgba(0, 18, 100, 0.2),
+      inset 0 1px 0 #ffffff;
+    transition-duration: 220ms;
+  }
+}
+
+.mail-intro-enter[data-state="shown"]:active {
+  transform: translate(-50%, -50%) scale(0.97);
+  transition-duration: 120ms;
+}
+
+.mail-intro-enter:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.6);
+  outline-offset: 4px;
+}
+
+/* Latin labels read better set closer than Chinese or Japanese ones. */
+.mail-intro-enter:lang(en),
+.mail-intro-enter:lang(fr),
+.mail-intro-enter:lang(es) {
+  letter-spacing: 0.02em;
+  text-indent: 0;
+}
+
+/* Carried off downwind with everything else. */
+.mail-intro-enter[data-state="gone"] {
+  opacity: 0;
+  transform: translate(calc(-50% + 64px), -50%);
+  transition: opacity 240ms ease-in,
+    transform 320ms cubic-bezier(0.5, 0, 0.9, 0.4);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ---------- P2 shell: list scroller, phone safe area, row actions ---------- */
+
+/* The list / drafts / todos scrollers are the real scroll bodies. Only they receive the phone
+   bottom gap, so the floating AI bubble can never cover the last row; desktop keeps no extra
+   distance (and the list header/toolbars stay pinned). */
+.mail-list-scroll {
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+@media (max-width: 963px) {
+  .mail-list-scroll {
+    padding-bottom: calc(6rem + env(safe-area-inset-bottom));
+    scroll-padding-bottom: calc(6rem + env(safe-area-inset-bottom));
+  }
+}
+
+/* The touch-only more button must not intercept pointer clicks while it is invisible (desktop
+   uses the hover pill); the coarse-pointer rule below re-enables it. */
+.mail-row-more {
+  pointer-events: none;
+}
+
+/* A coarse pointer has no hover: the row's hover pill is replaced by the always-visible
+   more-menu button. Both expose the same archive / read / trash actions. */
+@media (hover: none), (pointer: coarse) {
+  .mail-row-actions {
+    display: none;
+  }
+
+  .mail-row-more {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+/* ---------- P2 list header: width-aware tools and row metadata ---------- */
+
+/* The list pane can be only 304px wide inside the three-plane shell, so compose/search fold into
+   one accessible menu below 380px instead of two permanent icon buttons. */
+.mail-list {
+  container-type: inline-size;
+}
+
+.mail-list-tools {
+  display: none;
+}
+
+.mail-list-more {
+  display: inline-flex;
+}
+
+.mail-list-unread-hint {
+  display: none;
+}
+
+/* The loaded count shares the 52px bar with the Flow pill; below 340px it would squeeze the
+   folder title, so it stays on the h1's accessible name instead. */
+.mail-list-loaded {
+  display: none;
+}
+
+/* A source / mailbox tag keeps its own capped area: it can never eat the subject line. */
+.mail-row-tag {
+  max-width: 6.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@container (min-width: 380px) {
+  .mail-list-tools {
+    display: inline-flex;
+  }
+
+  .mail-list-more {
+    display: none;
+  }
+}
+
+/* The writable-unread hint fits the default 368px list but not the 304px floor (it stays on the
+   button's aria-label there). */
+@container (min-width: 340px) {
+  .mail-list-loaded {
+    display: inline-flex;
+  }
+
+  .mail-list-unread-hint {
+    display: inline;
+  }
+}
+
+/* ---------- P2 reader: verification code / link readout ---------- */
+
+.code-readout {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0 2px;
+}
+
+.cr-item {
+  display: flex;
+  min-height: 30px;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--mail-border-subtle);
+  border-radius: 8px;
+  background: var(--mail-wash);
+  font-size: 12px;
+  color: var(--mail-ink-2);
+}
+
+.cr-label {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--mail-ink-3);
+  text-transform: uppercase;
+}
+
+.cr-lamp {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--mail-green);
+}
+
+.cr-code {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--mail-ink);
+  user-select: text;
+}
+
+.cr-item .mono {
+  font-family: var(--mail-font-mono, ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace);
+}
+
+.cr-link {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--mail-accent-text);
+  font-size: 11.5px;
+  text-align: left;
+  text-decoration: underline;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cr-link:hover {
+  color: var(--mail-accent);
+}
+
+.cr-link:focus-visible,
+.cr-copy:focus-visible {
+  outline: 2px solid var(--mail-accent);
+  outline-offset: 2px;
+}
+
+.cr-copy {
+  flex: 0 0 auto;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  padding: 0 8px;
+  background: var(--mail-wash-strong);
+  color: var(--mail-ink-2);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.cr-copy:hover {
+  color: var(--mail-ink);
+}

@@ -1,0 +1,26 @@
+<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M17.6816 6.04553H21.9998V18.5454C21.9998 19.2985 21.3892 19.909 20.6362 19.909H18.3635C18.2739 19.909 18.1853 19.8914 18.1025 19.8571C18.0198 19.8229 17.9447 19.7727 17.8813 19.7093C17.818 19.646 17.7678 19.5709 17.7335 19.4881C17.6993 19.4054 17.6816 19.3168 17.6816 19.2272V6.04553Z" fill="url(#gmail__paint0_linear_2249_1218)"/>
+<path d="M6.31814 6.04553H2V18.5454C2 19.2985 2.61056 19.909 3.36362 19.909H5.63633C5.72587 19.909 5.81453 19.8914 5.89725 19.8571C5.97997 19.8229 6.05513 19.7727 6.11844 19.7093C6.18175 19.646 6.23198 19.5709 6.26624 19.4881C6.3005 19.4054 6.31814 19.3168 6.31814 19.2272V6.04553Z" fill="#FC413D"/>
+<path d="M5.5484 4.50639C4.63556 3.73912 3.27365 3.85708 2.50638 4.76991C1.73911 5.68263 1.85707 7.04455 2.7699 7.81193L11.415 15.0788C11.5789 15.2165 11.786 15.292 12 15.292C12.214 15.292 12.4211 15.2165 12.5849 15.0788L21.2301 7.81181C22.1428 7.04455 22.2607 5.68263 21.4935 4.7698C20.7262 3.85708 19.3643 3.73912 18.4516 4.50639L11.9999 9.92952L5.5484 4.50639Z" fill="url(#gmail__paint1_linear_2249_1218)"/>
+<defs>
+<linearGradient id="gmail__paint0_linear_2249_1218" x1="19.8407" y1="6.04553" x2="19.8407" y2="19.909" gradientUnits="userSpaceOnUse">
+<stop stop-color="#60D673"/>
+<stop offset="0.17" stop-color="#42C868"/>
+<stop offset="0.39" stop-color="#0EBC5F"/>
+<stop offset="0.62" stop-color="#00A9BB"/>
+<stop offset="0.86" stop-color="#3C90FF"/>
+<stop offset="1" stop-color="#3186FF"/>
+</linearGradient>
+<linearGradient id="gmail__paint1_linear_2249_1218" x1="2.00002" y1="6.28751" x2="21.9998" y2="6.28751" gradientUnits="userSpaceOnUse">
+<stop offset="0.08" stop-color="#FF63A0"/>
+<stop offset="0.3" stop-color="#FC413D"/>
+<stop offset="0.5" stop-color="#FC413D"/>
+<stop offset="0.65" stop-color="#FC413D"/>
+<stop offset="0.72" stop-color="#FC5C30"/>
+<stop offset="0.86" stop-color="#FEB10C"/>
+<stop offset="0.91" stop-color="#FEC700"/>
+<stop offset="0.96" stop-color="#FFDB0F"/>
+</linearGradient>
+</defs>
+</svg>
+<!-- Modified from WaftMail (Apache-2.0, 4d276588a055c15fb44a256f1a5af974dc8d05ea); changes: none, artwork copied verbatim. -->

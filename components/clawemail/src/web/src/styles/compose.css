@@ -1,0 +1,419 @@
+/*
+ * 写信卡片「纸页抽屉」样式（Track D 自有文件）
+ *
+ * Modified from WaftMail (Apache-2.0, 4d276588a055c15fb44a256f1a5af974dc8d05ea); changes:
+ * 本文件是 ClawEmail 自有样式（未从上游拷贝文本），只把 token 来源改到移植后的
+ * styles/index.css：--cp-* 直接吃 --mail-* 三平面变量，删掉已移除的旧调色板
+ * （--surface/--text/--accent/--border/--muted/--font-*）与 --mail-font-*、--mail-radius
+ * 这些不再存在的中间变量，兜底色/字体栈按移植后的值写死。
+ *
+ * 外层由 App shell 决定（同页抽屉传 inline=true → 不再自带遮罩；旧调用仍可用弹层）。
+ * 全部规则限定在 .compose-card / .compose-overlay 作用域内，避免污染 shell。
+ */
+
+:root {
+  /* 三平面 --mail-* token（styles/index.css）；未挂载到应用壳时回退到同一套硬编码值。 */
+  --cp-paper: var(--mail-paper, #ffffff);
+  --cp-paper-2: var(--mail-bg, #f6f7f9);
+  --cp-ink: var(--mail-ink, #18181c);
+  --cp-muted: var(--mail-ink-2, #585963);
+  --cp-line: var(--mail-border, rgba(15, 18, 28, 0.068));
+  --cp-accent: var(--mail-accent, #2563eb);
+  --cp-accent-soft: var(--mail-accent-soft, rgba(37, 99, 235, 0.095));
+  --cp-danger: var(--mail-red, #dc2626);
+  --cp-radius: 16px;
+  --cp-shadow: var(--mail-shadow-lg, 0 20px 48px rgba(15, 18, 28, 0.14), 0 0 0 0.5px rgba(15, 18, 28, 0.08));
+  --cp-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --cp-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  /* 纸面高光：亮色主题用白，暗色主题必须换成微弱白光，否则在黑纸上糊一片白斑。 */
+  --cp-sheen: rgba(255, 255, 255, 0.7);
+  --cp-edge: rgba(255, 255, 255, 0.75);
+  --cp-on-accent: #fffaf2;
+}
+
+/* 主题信号：html.dark 与 html[data-theme="dark"] 二选一（见 styles/index.css） */
+html.dark,
+html[data-theme="dark"] {
+  --cp-sheen: rgba(255, 255, 255, 0.05);
+  --cp-edge: rgba(255, 255, 255, 0.1);
+}
+
+.compose-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  background: color-mix(in srgb, #2b2418 42%, transparent);
+  backdrop-filter: blur(2px);
+}
+
+.compose-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 100%);
+  max-height: min(88dvh, 900px);
+  overflow: hidden;
+  font-family: var(--cp-font);
+  color: var(--cp-ink);
+  background:
+    radial-gradient(120% 80% at 100% 0%, var(--cp-sheen) 0%, rgba(255, 255, 255, 0) 55%),
+    linear-gradient(180deg, var(--cp-paper) 0%, var(--cp-paper-2) 100%);
+  border: 1px solid var(--cp-line);
+  border-radius: var(--cp-radius);
+  box-shadow: var(--cp-shadow);
+}
+.compose-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  box-shadow: inset 0 1px 0 var(--cp-edge);
+}
+
+/* 同页抽屉：由 shell 控制外层容器尺寸，卡片自身撑满、不再浮层 */
+.compose-card--inline {
+  width: 100%;
+  max-height: none;
+  height: 100%;
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+}
+
+.compose-card .compose-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--cp-line);
+}
+.compose-card .compose-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+.compose-card .compose-head h2 .dot-accent { color: var(--cp-accent); }
+.compose-card .compose-head .icon-btn {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--cp-muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.compose-card .compose-head .icon-btn:hover {
+  background: var(--cp-accent-soft);
+  border-color: var(--cp-line);
+  color: var(--cp-accent);
+}
+
+.compose-card .compose-fields {
+  display: flex;
+  flex-direction: column;
+  padding: 8px 16px 4px;
+  border-bottom: 1px solid var(--cp-line);
+}
+.compose-card .cf-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  border-bottom: 1px dashed color-mix(in srgb, var(--cp-line) 70%, transparent);
+}
+.compose-card .cf-row:last-child { border-bottom: none; }
+.compose-card .cf-k {
+  flex: none;
+  width: 54px;
+  font-size: 11.5px;
+  color: var(--cp-muted);
+  font-family: var(--cp-mono);
+  letter-spacing: 0.02em;
+}
+.compose-card .cf-static { font-size: 13px; color: var(--cp-ink); overflow-wrap: anywhere; }
+.compose-card .cf-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 6px 2px;
+  font-size: 13px;
+  color: var(--cp-ink);
+  font-family: var(--cp-font);
+}
+.compose-card .cf-row input:focus { outline: none; }
+.compose-card .cf-row:focus-within {
+  box-shadow: inset 2px 0 0 var(--cp-accent);
+}
+.compose-card .cf-ccbtn {
+  flex: none;
+  border: none;
+  background: transparent;
+  color: var(--cp-accent);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 0 2px;
+}
+.compose-card .cf-replyall {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--cp-muted);
+  padding: 6px 0;
+}
+
+.compose-card .compose-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--cp-line);
+  background: color-mix(in srgb, var(--cp-paper) 65%, transparent);
+}
+.compose-card .compose-toolbar .seg {
+  display: inline-flex;
+  border: 1px solid var(--cp-line);
+  border-radius: 9px;
+  overflow: hidden;
+  background: var(--cp-paper);
+}
+.compose-card .compose-toolbar .seg button {
+  border: none;
+  background: transparent;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  color: var(--cp-muted);
+  cursor: pointer;
+}
+.compose-card .compose-toolbar .seg button.on {
+  background: var(--cp-accent-soft);
+  color: var(--cp-accent);
+  font-weight: 600;
+}
+.compose-card .rt-tools { display: inline-flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+.compose-card .tb-div {
+  width: 1px;
+  height: 18px;
+  background: var(--cp-line);
+  margin: 0 4px;
+}
+.compose-card .tb-btn {
+  display: inline-grid;
+  place-items: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--cp-muted);
+  cursor: pointer;
+}
+.compose-card .tb-btn svg { width: 16px; height: 16px; }
+.compose-card .tb-btn:hover { background: var(--cp-accent-soft); color: var(--cp-accent); }
+.compose-card .tb-btn.on {
+  background: var(--cp-accent-soft);
+  border-color: color-mix(in srgb, var(--cp-accent) 32%, var(--cp-line));
+  color: var(--cp-accent);
+}
+.compose-card .tb-glyph { font-size: 13px; font-family: var(--cp-font); }
+.compose-card .tb-h2 { gap: 3px; grid-auto-flow: column; }
+.compose-card .tb-h2-tag { font-size: 9.5px; font-family: var(--cp-mono); letter-spacing: 0.02em; }
+.compose-card .tb-spacer { flex: 1 1 auto; }
+
+.compose-card .compose-body {
+  flex: 1 1 auto;
+  min-height: 220px;
+  overflow-y: auto;
+  padding: 0;
+  display: flex;
+}
+.compose-card .compose-body.is-preview { min-height: 280px; }
+.compose-card .compose-text {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 240px;
+  resize: none;
+  border: none;
+  background: transparent;
+  padding: 14px 16px;
+  font-family: var(--cp-font);
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--cp-ink);
+}
+.compose-card .compose-text:focus { outline: none; }
+.compose-card .compose-preview-frame {
+  /* 高度由 SandboxedEmailFrame 自量自撑；调用方只负责让它占满可用宽度/高度。 */
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+}
+/* TipTap 编辑器（沿用旧类名，纸面内边距对齐纯文本模式） */
+.compose-card .rt-wrap { flex: 1 1 auto; display: flex; }
+.compose-card .rt-content {
+  flex: 1 1 auto;
+  min-height: 240px;
+  padding: 14px 16px;
+  outline: none;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--cp-ink);
+}
+.compose-card .rt-content h2 { font-size: 18px; margin: 12px 0 6px; }
+.compose-card .rt-content h3 { font-size: 15.5px; margin: 10px 0 6px; }
+.compose-card .rt-content blockquote {
+  margin: 8px 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--cp-line);
+  color: var(--cp-muted);
+}
+.compose-card .rt-content ul,
+.compose-card .rt-content ol { padding-left: 22px; margin: 6px 0; }
+.compose-card .rt-content a { color: var(--cp-accent); }
+.compose-card .rt-content code {
+  font-family: var(--cp-mono);
+  font-size: 12.5px;
+  background: color-mix(in srgb, var(--cp-line) 45%, transparent);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+.compose-card .rt-content p.is-editor-empty:first-child::before,
+.compose-card .rt-content[data-placeholder]:empty::before {
+  content: attr(data-placeholder);
+  color: var(--cp-muted);
+  float: left;
+  height: 0;
+  pointer-events: none;
+}
+.compose-card .rt-loading {
+  padding: 16px;
+  color: var(--cp-muted);
+  font-size: 12.5px;
+}
+
+/* ---------- 发送前护栏（附件意图） ---------- */
+.compose-card .compose-guard {
+  margin: 0 14px 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--cp-danger) 55%, var(--cp-line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--cp-danger) 7%, var(--cp-paper));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.compose-card .compose-guard-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--cp-danger);
+  font-size: 12.5px;
+}
+.compose-card .compose-guard-head svg { width: 15px; height: 15px; }
+.compose-card .compose-guard ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--cp-ink);
+}
+.compose-card .compose-guard-note {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--cp-muted);
+}
+.compose-card .compose-guard-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.compose-card .compose-stats {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 16px;
+  border-top: 1px solid var(--cp-line);
+  font-size: 11px;
+  color: var(--cp-muted);
+  font-family: var(--cp-mono);
+}
+.compose-card .cs-count b { color: var(--cp-ink); font-weight: 600; }
+.compose-card .cs-dot { margin: 0 6px; opacity: 0.6; }
+.compose-card .cs-saved { display: inline-flex; align-items: center; gap: 4px; color: var(--cp-muted); }
+.compose-card .cs-tick {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--cp-accent);
+}
+.compose-card .cs-clear {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: var(--cp-muted);
+  font-size: 11px;
+  cursor: pointer;
+  font-family: var(--cp-font);
+}
+.compose-card .cs-clear:hover:not(:disabled) { color: var(--cp-danger); }
+
+.compose-card .compose-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--cp-line);
+  background: color-mix(in srgb, var(--cp-paper) 78%, transparent);
+}
+.compose-card .compose-foot .primary,
+.compose-card .compose-foot .ghost,
+.compose-card .compose-guard-actions .primary,
+.compose-card .compose-guard-actions .ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 9px;
+  padding: 8px 16px;
+  font-size: 12.5px;
+  border: 1px solid var(--cp-line);
+  background: var(--cp-paper);
+  color: var(--cp-ink);
+  cursor: pointer;
+}
+.compose-card .compose-foot .primary,
+.compose-card .compose-guard-actions .primary {
+  background: var(--cp-accent);
+  border-color: var(--cp-accent);
+  color: var(--cp-on-accent);
+  font-weight: 600;
+}
+.compose-card .compose-foot button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+@media (max-width: 640px) {
+  .compose-overlay { padding: 0; place-items: stretch; }
+  .compose-card {
+    width: 100%;
+    max-height: 100dvh;
+    height: 100dvh;
+    border-radius: 0;
+    border: none;
+  }
+  .compose-card .cf-k { width: 46px; }
+  .compose-card .compose-body { min-height: 160px; }
+  .compose-card .compose-toolbar { padding: 6px 10px; }
+}

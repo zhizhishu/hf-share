@@ -1,0 +1,6 @@
+<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="2" y="4.5" width="20" height="15" rx="3.5" fill="#16A34A"/>
+  <path d="M3.5 7.5L12 13L20.5 7.5" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="12" y="17.3" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system,sans-serif" font-size="6.2" font-weight="800" letter-spacing="-0.3">126</text>
+</svg>
+<!-- Modified from WaftMail (Apache-2.0, 4d276588a055c15fb44a256f1a5af974dc8d05ea); changes: none, artwork copied verbatim. -->

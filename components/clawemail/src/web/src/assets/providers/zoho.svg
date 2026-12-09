@@ -1,0 +1,7 @@
+<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="2" y="7" width="6.2" height="10" rx="1.6" transform="rotate(-10 2 7)" fill="#E42527"/>
+  <rect x="6.5" y="6.2" width="6.2" height="10.4" rx="1.6" transform="rotate(6 6.5 6.2)" fill="#089949"/>
+  <rect x="11.4" y="6.8" width="6.2" height="10.2" rx="1.6" transform="rotate(-5 11.4 6.8)" fill="#226DB4"/>
+  <rect x="16" y="6.4" width="6.2" height="10.4" rx="1.6" transform="rotate(8 16 6.4)" fill="#F9B21D"/>
+</svg>
+<!-- Modified from WaftMail (Apache-2.0, 4d276588a055c15fb44a256f1a5af974dc8d05ea); changes: none, artwork copied verbatim. -->
