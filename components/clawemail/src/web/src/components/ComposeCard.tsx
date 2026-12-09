@@ -1,6 +1,8 @@
-import { Suspense, lazy, useEffect, useRef, useState, type ReactNode, type MouseEvent as RMouseEvent, type KeyboardEvent as RKeyboardEvent } from "react";
+import { Suspense, lazy, useEffect, useRef, useState, type ReactNode, type MouseEvent as RMouseEvent } from "react";
 import { sendMail, replyMail, type MailDetail } from "../api";
-import type { RichEditorHandle } from "./RichTextEditor";
+import type { RichEditorHandle, RichFmt } from "./RichTextEditor";
+import { SandboxedEmailFrame } from "./SandboxedEmailFrame";
+import "../styles/compose.css";
 
 // TipTap 约 100KB gzip，懒加载切出首屏主包；富文本模式才会拉这个 chunk
 const RichTextEditor = lazy(() => import("./RichTextEditor").then((m) => ({ default: m.RichTextEditor })));
@@ -12,6 +14,11 @@ type Props = {
   open: boolean;
   fromMailbox: string;
   reply?: MailDetail | null; // 传入则进入“回复”模式（自动引用原文 + 走线程回复接口）
+  /**
+   * 外层壳由 App shell 控制（同页抽屉）时传 true：本组件只渲染卡片本身，
+   * 不再自带全屏遮罩；默认 false 保留旧的弹出层行为，两者都可用。
+   */
+  inline?: boolean;
   onClose: () => void;
   onSent: (msg: string) => void;
   onError: (msg: string) => void;
@@ -21,6 +28,8 @@ const splitRecipients = (v: string) => v.split(/[,\n;]/).map((s) => s.trim()).fi
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const stripHtml = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 const clock = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+// 附件意图：只在“新写信”里拦，回复模式引用原文常含“附件”二字，不误伤。
+const ATTACHMENT_INTENT = /(见附件|附件|附上|随信附上|attach(?:ed|ment)?|enclosed|see attached)/i;
 
 // 16px 线性 SVG 图标（替掉廉价感的 emoji，单色走 currentColor）
 const svg = (path: ReactNode) => (
@@ -35,11 +44,23 @@ const Ico = {
   listUl: svg(<><path d="M8 6h13M8 12h13M8 18h13" /><circle cx="3.5" cy="6" r="1.1" fill="currentColor" stroke="none" /><circle cx="3.5" cy="12" r="1.1" fill="currentColor" stroke="none" /><circle cx="3.5" cy="18" r="1.1" fill="currentColor" stroke="none" /></>),
   listOl: svg(<><path d="M10 6h11M10 12h11M10 18h11" /><path d="M4 5.5 5.2 5v3M3.6 15.2c.2-.7 1.6-.7 1.6.2 0 .6-.6.9-1.4 1.8h1.6" strokeWidth={1.4} /></>),
   quote: svg(<><path d="M7 7H4a1 1 0 0 0-1 1v3a1 1 0 0 0 1 1h2v2a2 2 0 0 1-2 2M18 7h-3a1 1 0 0 0-1 1v3a1 1 0 0 0 1 1h2v2a2 2 0 0 1-2 2" /></>),
-  code: svg(<><path d="m9 8-4 4 4 4M15 8l4 4-4 4" /></>)
+  code: svg(<><path d="m9 8-4 4 4 4M15 8l4 4-4 4" /></>),
+  paperclip: svg(<><path d="M21.4 11.05 12.25 20.2a5.5 5.5 0 0 1-7.78-7.78l9.19-9.19a3.67 3.67 0 0 1 5.19 5.19l-9.2 9.19a1.83 1.83 0 0 1-2.59-2.59l8.49-8.48" /></>)
 };
 
-export function ComposeCard({ open, fromMailbox, reply, onClose, onSent, onError }: Props) {
-  const { lang } = usePrefs();
+const EMPTY_FMT: RichFmt = {
+  bold: false,
+  italic: false,
+  underline: false,
+  strike: false,
+  ul: false,
+  ol: false,
+  block: "",
+  link: false
+};
+
+export function ComposeCard({ open, fromMailbox, reply, inline = false, onClose, onSent, onError }: Props) {
+  const { lang, theme } = usePrefs();
   const L = (zh: string, en: string) => (lang === "zh" ? zh : en);
 
   const [to, setTo] = useState("");
@@ -54,7 +75,8 @@ export function ComposeCard({ open, fromMailbox, reply, onClose, onSent, onError
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [savedAt, setSavedAt] = useState<string | null>(null); // 草稿「已保存」时间戳
-  const [fmt, setFmt] = useState({ bold: false, italic: false, underline: false, ul: false, ol: false, block: "" });
+  const [fmt, setFmt] = useState(EMPTY_FMT);
+  const [attachGuard, setAttachGuard] = useState<{ reasons: string[] } | null>(null);
   const richRef = useRef<RichEditorHandle>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const saveTimer = useRef<number | null>(null);
@@ -65,6 +87,7 @@ export function ComposeCard({ open, fromMailbox, reply, onClose, onSent, onError
   useEffect(() => {
     if (!open) return;
     setCc(""); setBcc(""); setShowCcBcc(false); setReplyAll(false); setPreview(false); setBusy(false); setSavedAt(null);
+    setAttachGuard(null); setFmt(EMPTY_FMT);
     if (reply) {
       setTo(reply.source || "");
       setSubject(/^re:/i.test(reply.subject || "") ? reply.subject || "" : `Re: ${reply.subject || ""}`);
@@ -152,9 +175,9 @@ export function ComposeCard({ open, fromMailbox, reply, onClose, onSent, onError
     setRichHtml(richRef.current?.innerHTML ?? "");
     refreshFmt();
   }
-  function toggleBlock(tag: string) {
-    const cur = (document.queryCommandValue("formatBlock") || "").toLowerCase();
-    exec("formatBlock", cur === tag ? "p" : tag);
+  // TipTap 内部做 toggleHeading/toggleBlockquote：同格式再点一次回到段落。
+  function toggleBlock(tag: "h2" | "blockquote") {
+    exec("formatBlock", tag);
   }
   function insertCode() {
     richRef.current?.focus();
@@ -168,17 +191,7 @@ export function ComposeCard({ open, fromMailbox, reply, onClose, onSent, onError
   }
   // 工具按钮统一 onMouseDown（preventDefault 保住选区，点击不丢焦点）
   const mdCmd = (cmd: string) => (e: RMouseEvent) => { e.preventDefault(); exec(cmd); };
-  const mdBlock = (tag: string) => (e: RMouseEvent) => { e.preventDefault(); toggleBlock(tag); };
-
-  function onRichKeyDown(e: RKeyboardEvent<HTMLDivElement>) {
-    const mod = e.ctrlKey || e.metaKey;
-    if (!mod) return;
-    const k = e.key.toLowerCase();
-    if (k === "b") { e.preventDefault(); exec("bold"); }
-    else if (k === "i") { e.preventDefault(); exec("italic"); }
-    else if (k === "u") { e.preventDefault(); exec("underline"); }
-    else if (k === "k") { e.preventDefault(); promptLink(); }
-  }
+  const mdBlock = (tag: "h2" | "blockquote") => (e: RMouseEvent) => { e.preventDefault(); toggleBlock(tag); };
 
   function insertImg(src: string) {
     const tag = `<img src="${src}" style="max-width:100%" alt="" />`;
@@ -208,6 +221,31 @@ export function ComposeCard({ open, fromMailbox, reply, onClose, onSent, onError
     return { content: body, html: false };
   }
 
+  /**
+   * 发送前护栏：本站 /api/send 只有 from/to/cc/bcc/subject/body/html，没有附件字段。
+   * 因此不做「附件上传」假按钮，只在正文/主题明明要附件时如实提示并让用户决定。
+   */
+  function attachmentWarnings(): string[] {
+    if (reply) return []; // 回复引用原文常含“附件”，不误伤
+    const { content, html } = currentBody();
+    const text = html ? stripHtml(content) : content;
+    const hay = `${subject}\n${text}`;
+    const reasons: string[] = [];
+    if (ATTACHMENT_INTENT.test(hay) || /cid:/i.test(content)) {
+      reasons.push(L(
+        "主题/正文提到附件，但本站发信接口没有附件字段——发出去对方收不到任何附件，也不会显示“已附带”。",
+        "The subject/body mentions an attachment, but this send API has no attachment field — the recipient will get none, and nothing will claim it is attached."
+      ));
+    }
+    if (/<img[^>]+src=["']data:/i.test(content)) {
+      reasons.push(L(
+        "正文含 data: 内嵌图片，多数邮件客户端会拦截；建议改用「图片链接」。",
+        "The body contains data: inline images; most mail clients block them — use an image URL instead."
+      ));
+    }
+    return reasons;
+  }
+
   function clearDraft() {
     try { localStorage.removeItem(draftKey()); } catch { /* noop */ }
   }
@@ -220,7 +258,12 @@ export function ComposeCard({ open, fromMailbox, reply, onClose, onSent, onError
     refreshFmt();
   }
 
-  async function handleSend() {
+  async function handleSend(force = false) {
+    if (!force) {
+      const reasons = attachmentWarnings();
+      if (reasons.length > 0) { setAttachGuard({ reasons }); return; }
+    }
+    setAttachGuard(null);
     const { content, html } = currentBody();
     setBusy(true);
     try {
@@ -252,104 +295,152 @@ export function ComposeCard({ open, fromMailbox, reply, onClose, onSent, onError
 
   const canSend = reply ? true : Boolean(fromMailbox) && splitRecipients(to).length > 0;
   const { content: pvContent, html: pvHtml } = currentBody();
-  const previewSrc = pvHtml ? pvContent : `<pre style="white-space:pre-wrap;font-family:ui-sans-serif,system-ui;font-size:14px;color:#111">${esc(pvContent)}</pre>`;
+  const previewSrc = pvHtml ? pvContent : `<pre style="white-space:pre-wrap;font-family:ui-sans-serif,system-ui;font-size:14px;color:inherit">${esc(pvContent)}</pre>`;
 
   // 实时字数/字符统计（富文本/HTML 去标签后计；CJK 逐字、拉丁按词组）
   const plain = mode === "text" ? body : stripHtml(mode === "rich" ? richHtml : body);
   const chars = [...plain].length;
-  const words = (plain.match(/[㐀-鿿豈-﫿]/g)?.length || 0) + (plain.match(/[A-Za-z0-9À-ɏ]+/g)?.length || 0);
+  const words = (plain.match(/[㐀-鿿豈-﫿]/g)?.length || 0) + (plain.match(/[A-Za-z0-9À-ɏ]+/g)?.length || 0);
   const hasContent = Boolean(plain.trim()) || Boolean((mode === "rich" ? richHtml : body).trim());
+  const cardLabel = reply ? L("回复", "Reply") : L("写邮件", "Compose");
 
-  return (
-    <div className="compose-overlay" onClick={onClose}>
-      <div className="compose-card" role="dialog" aria-label={reply ? L("回复", "Reply") : L("写邮件", "Compose")} onClick={(e) => e.stopPropagation()}>
-        <header className="compose-head">
-          <h2>{reply ? L("回复", "Reply") : L("写邮件", "Compose")}<span className="dot-accent">.</span></h2>
-          <button className="icon-btn" onClick={onClose} aria-label="close">×</button>
-        </header>
+  const card = (
+    <div
+      className={`compose-card${inline ? " compose-card--inline" : ""}`}
+      role="dialog"
+      aria-label={cardLabel}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <header className="compose-head">
+        <h2>{cardLabel}<span className="dot-accent">.</span></h2>
+        <button className="icon-btn" onClick={onClose} aria-label="close">×</button>
+      </header>
 
-        <div className="compose-fields">
-          <div className="cf-row"><span className="cf-k">{L("发件人", "From")}</span><span className="cf-static">{fromMailbox || "—"}</span></div>
-          <div className="cf-row"><span className="cf-k">{L("收件人", "To")}</span>
-            {reply
-              ? <span className="cf-static">{to || "—"}</span>
-              : <input value={to} onChange={(e) => setTo(e.target.value)} placeholder="alice@example.com, bob@example.com" />}
-            {!reply && <button className="mini-link cf-ccbtn" onClick={() => setShowCcBcc((s) => !s)}>{showCcBcc ? L("收起", "hide") : L("抄送/密送", "cc/bcc")}</button>}
-          </div>
-          {!reply && showCcBcc && (
-            <>
-              <div className="cf-row"><span className="cf-k">{L("抄送", "Cc")}</span><input value={cc} onChange={(e) => setCc(e.target.value)} placeholder={L("可选", "optional")} /></div>
-              <div className="cf-row"><span className="cf-k">{L("密送", "Bcc")}</span><input value={bcc} onChange={(e) => setBcc(e.target.value)} placeholder={L("可选", "optional")} /></div>
-            </>
-          )}
-          <div className="cf-row"><span className="cf-k">{L("主题", "Subject")}</span><input className="cf-subj" value={subject} onChange={(e) => setSubject(e.target.value)} placeholder={L("主题", "Subject")} /></div>
-          {reply && <label className="cf-replyall"><input type="checkbox" checked={replyAll} onChange={(e) => setReplyAll(e.target.checked)} />{L("回复全部", "Reply all")}</label>}
+      <div className="compose-fields">
+        <div className="cf-row"><span className="cf-k">{L("发件人", "From")}</span><span className="cf-static">{fromMailbox || "—"}</span></div>
+        <div className="cf-row"><span className="cf-k">{L("收件人", "To")}</span>
+          {reply
+            ? <span className="cf-static">{to || "—"}</span>
+            : <input value={to} onChange={(e) => setTo(e.target.value)} placeholder="alice@example.com, bob@example.com" />}
+          {!reply && <button className="mini-link cf-ccbtn" onClick={() => setShowCcBcc((s) => !s)}>{showCcBcc ? L("收起", "hide") : L("抄送/密送", "cc/bcc")}</button>}
         </div>
-
-        <div className="compose-toolbar">
-          <div className="seg">
-            {(["text", "rich", "html"] as Mode[]).map((m) => (
-              <button key={m} className={mode === m ? "on" : ""} onClick={() => switchMode(m)}>
-                {m === "text" ? L("纯文本", "Text") : m === "rich" ? L("富文本", "Rich") : "HTML"}
-              </button>
-            ))}
-          </div>
-          {mode === "rich" && !preview && (
-            <>
-              <span className="tb-div" />
-              <div className="rt-tools">
-                <button className={`tb-btn tb-glyph ${fmt.bold ? "on" : ""}`} onMouseDown={mdCmd("bold")} title={L("加粗 (Ctrl+B)", "Bold (Ctrl+B)")}><b>B</b></button>
-                <button className={`tb-btn tb-glyph ${fmt.italic ? "on" : ""}`} onMouseDown={mdCmd("italic")} title={L("斜体 (Ctrl+I)", "Italic (Ctrl+I)")}><i>I</i></button>
-                <button className={`tb-btn tb-glyph ${fmt.underline ? "on" : ""}`} onMouseDown={mdCmd("underline")} title={L("下划线 (Ctrl+U)", "Underline (Ctrl+U)")}><u>U</u></button>
-                <span className="tb-div" />
-                <button className={`tb-btn ${fmt.block === "h3" ? "on" : ""}`} onMouseDown={mdBlock("h3")} title={L("标题", "Heading")}>{Ico.heading}</button>
-                <button className={`tb-btn ${fmt.ul ? "on" : ""}`} onMouseDown={mdCmd("insertUnorderedList")} title={L("项目符号列表", "Bulleted list")}>{Ico.listUl}</button>
-                <button className={`tb-btn ${fmt.ol ? "on" : ""}`} onMouseDown={mdCmd("insertOrderedList")} title={L("编号列表", "Numbered list")}>{Ico.listOl}</button>
-                <span className="tb-div" />
-                <button className="tb-btn" onMouseDown={(e) => { e.preventDefault(); promptLink(); }} title={L("链接 (Ctrl+K)", "Link (Ctrl+K)")}>{Ico.link}</button>
-                <button className={`tb-btn ${fmt.block === "blockquote" ? "on" : ""}`} onMouseDown={mdBlock("blockquote")} title={L("引用", "Quote")}>{Ico.quote}</button>
-                <button className="tb-btn" onMouseDown={(e) => { e.preventDefault(); insertCode(); }} title={L("代码", "Code")}>{Ico.code}</button>
-              </div>
-            </>
-          )}
-          <span className="tb-spacer" />
-          <button className="tb-btn" onClick={linkImage} title={L("插入图片链接", "Image by URL")}>{Ico.image}</button>
-          <button className="tb-btn" onClick={() => fileRef.current?.click()} title={L("上传图片", "Upload image")}>{Ico.upload}</button>
-          <input ref={fileRef} type="file" accept="image/*" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) uploadImage(f); e.target.value = ""; }} />
-          <span className="tb-div" />
-          <button className={`tb-btn ${preview ? "on" : ""}`} onClick={() => setPreview((p) => !p)} title={L("预览", "Preview")}>{Ico.eye}</button>
-        </div>
-
-        <div className={`compose-body ${preview ? "is-preview" : ""}`}>
-          {preview ? (
-            <iframe className="compose-preview" title="preview" sandbox="" srcDoc={previewSrc} />
-          ) : mode === "rich" ? (
-            <Suspense fallback={<div className="rt-area rt-loading">{L("载入编辑器…", "loading editor…")}</div>}>
-              <RichTextEditor
-                ref={richRef}
-                initialHTML={richHtml}
-                placeholder={L("正文…", "Body…")}
-                onChange={(html: string) => setRichHtml(html)}
-              />
-            </Suspense>
-          ) : (
-            <textarea className="compose-text" value={body} onChange={(e) => setBody(e.target.value)} placeholder={mode === "html" ? L("HTML 源码…", "HTML source…") : L("正文…", "Body…")} />
-          )}
-        </div>
-
-        <div className="compose-stats">
-          <span className="cs-count">
-            <b>{words}</b> {L("词", "words")}<span className="cs-dot">·</span><b>{chars}</b> {L("字符", "chars")}
-          </span>
-          {savedAt && <span className="cs-saved" aria-live="polite"><span className="cs-tick" />{L("已保存", "Saved")} {savedAt}</span>}
-          <button className="cs-clear" onClick={handleClear} disabled={busy || !hasContent}>{L("清空", "Clear")}</button>
-        </div>
-
-        <footer className="compose-foot">
-          <button className="ghost" onClick={onClose} disabled={busy}>{L("取消", "Cancel")}</button>
-          <button className="primary" onClick={handleSend} disabled={busy || !canSend}>{busy ? L("发送中…", "Sending…") : L("发送", "Send")}</button>
-        </footer>
+        {!reply && showCcBcc && (
+          <>
+            <div className="cf-row"><span className="cf-k">{L("抄送", "Cc")}</span><input value={cc} onChange={(e) => setCc(e.target.value)} placeholder={L("可选", "optional")} /></div>
+            <div className="cf-row"><span className="cf-k">{L("密送", "Bcc")}</span><input value={bcc} onChange={(e) => setBcc(e.target.value)} placeholder={L("可选", "optional")} /></div>
+          </>
+        )}
+        <div className="cf-row"><span className="cf-k">{L("主题", "Subject")}</span><input className="cf-subj" value={subject} onChange={(e) => setSubject(e.target.value)} placeholder={L("主题", "Subject")} /></div>
+        {reply && <label className="cf-replyall"><input type="checkbox" checked={replyAll} onChange={(e) => setReplyAll(e.target.checked)} />{L("回复全部", "Reply all")}</label>}
       </div>
+
+      <div className="compose-toolbar">
+        <div className="seg">
+          {(["text", "rich", "html"] as Mode[]).map((m) => (
+            <button key={m} className={mode === m ? "on" : ""} onClick={() => switchMode(m)}>
+              {m === "text" ? L("纯文本", "Text") : m === "rich" ? L("富文本", "Rich") : "HTML"}
+            </button>
+          ))}
+        </div>
+        {mode === "rich" && !preview && (
+          <>
+            <span className="tb-div" />
+            <div className="rt-tools">
+              <button className={`tb-btn tb-glyph ${fmt.bold ? "on" : ""}`} onMouseDown={mdCmd("bold")} title={L("加粗 (Ctrl+B)", "Bold (Ctrl+B)")}><b>B</b></button>
+              <button className={`tb-btn tb-glyph ${fmt.italic ? "on" : ""}`} onMouseDown={mdCmd("italic")} title={L("斜体 (Ctrl+I)", "Italic (Ctrl+I)")}><i>I</i></button>
+              <button className={`tb-btn tb-glyph ${fmt.underline ? "on" : ""}`} onMouseDown={mdCmd("underline")} title={L("下划线 (Ctrl+U)", "Underline (Ctrl+U)")}><u>U</u></button>
+              <span className="tb-div" />
+              <button
+                className={`tb-btn tb-h2 ${fmt.block === "h2" ? "on" : ""}`}
+                onMouseDown={mdBlock("h2")}
+                title={L("标题（再点一次取消）", "Heading (click again to clear)")}
+                aria-pressed={fmt.block === "h2"}
+              >
+                {Ico.heading}
+                <span className="tb-h2-tag">H2</span>
+              </button>
+              <button className={`tb-btn ${fmt.ul ? "on" : ""}`} onMouseDown={mdCmd("insertUnorderedList")} title={L("项目符号列表", "Bulleted list")}>{Ico.listUl}</button>
+              <button className={`tb-btn ${fmt.ol ? "on" : ""}`} onMouseDown={mdCmd("insertOrderedList")} title={L("编号列表", "Numbered list")}>{Ico.listOl}</button>
+              <span className="tb-div" />
+              <button className="tb-btn" onMouseDown={(e) => { e.preventDefault(); promptLink(); }} title={L("链接 (Ctrl+K)", "Link (Ctrl+K)")}>{Ico.link}</button>
+              <button
+                className={`tb-btn ${fmt.block === "blockquote" ? "on" : ""}`}
+                onMouseDown={mdBlock("blockquote")}
+                title={L("引用（再点一次取消）", "Quote (click again to clear)")}
+                aria-pressed={fmt.block === "blockquote"}
+              >{Ico.quote}</button>
+              <button className="tb-btn" onMouseDown={(e) => { e.preventDefault(); insertCode(); }} title={L("代码", "Code")}>{Ico.code}</button>
+            </div>
+          </>
+        )}
+        <span className="tb-spacer" />
+        <button className="tb-btn" onClick={linkImage} title={L("插入图片链接", "Image by URL")}>{Ico.image}</button>
+        <button className="tb-btn" onClick={() => fileRef.current?.click()} title={L("插入本地图片（内嵌 data URL，非附件）", "Insert local image (inline data URL, not an attachment)")}>{Ico.upload}</button>
+        <input ref={fileRef} type="file" accept="image/*" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) uploadImage(f); e.target.value = ""; }} />
+        <span className="tb-div" />
+        <button className={`tb-btn ${preview ? "on" : ""}`} onClick={() => setPreview((p) => !p)} title={L("预览", "Preview")}>{Ico.eye}</button>
+      </div>
+
+      <div className={`compose-body ${preview ? "is-preview" : ""}`}>
+        {preview ? (
+          // 预览也是 HTML 入口：必须过与阅读器同一套 sanitizer + CSP 沙箱，
+          // 不能再用裸 <iframe srcDoc>。远程图片默认不拉取（需显式点“显示图片”）。
+          <SandboxedEmailFrame
+            html={previewSrc}
+            title={L("预览", "Preview")}
+            className="compose-preview-frame"
+            dark={theme === "dark"}
+            messageKey={`compose-preview:${draftKey()}`}
+          />
+        ) : mode === "rich" ? (
+          <Suspense fallback={<div className="rt-area rt-loading">{L("载入编辑器…", "loading editor…")}</div>}>
+            <RichTextEditor
+              ref={richRef}
+              initialHTML={richHtml}
+              placeholder={L("正文…", "Body…")}
+              onChange={(html: string) => setRichHtml(html)}
+              onState={setFmt}
+            />
+          </Suspense>
+        ) : (
+          <textarea className="compose-text" value={body} onChange={(e) => setBody(e.target.value)} placeholder={mode === "html" ? L("HTML 源码…", "HTML source…") : L("正文…", "Body…")} />
+        )}
+      </div>
+
+      {attachGuard && (
+        <div className="compose-guard" role="alert">
+          <div className="compose-guard-head">
+            {Ico.paperclip}
+            <strong>{L("发送前确认", "Confirm before sending")}</strong>
+          </div>
+          <ul>
+            {attachGuard.reasons.map((r) => <li key={r}>{r}</li>)}
+          </ul>
+          <p className="compose-guard-note">
+            {L("本站不提供附件上传，也不会伪造“已附带”状态。", "This app has no attachment upload and will not fake an attached state.")}
+          </p>
+          <div className="compose-guard-actions">
+            <button className="ghost" onClick={() => setAttachGuard(null)} disabled={busy}>{L("返回修改", "Go back")}</button>
+            <button className="primary" onClick={() => void handleSend(true)} disabled={busy}>{L("仍然发送", "Send anyway")}</button>
+          </div>
+        </div>
+      )}
+
+      <div className="compose-stats">
+        <span className="cs-count">
+          <b>{words}</b> {L("词", "words")}<span className="cs-dot">·</span><b>{chars}</b> {L("字符", "chars")}
+        </span>
+        {savedAt && <span className="cs-saved" aria-live="polite"><span className="cs-tick" />{L("已保存", "Saved")} {savedAt}</span>}
+        <button className="cs-clear" onClick={handleClear} disabled={busy || !hasContent}>{L("清空", "Clear")}</button>
+      </div>
+
+      <footer className="compose-foot">
+        <button className="ghost" onClick={onClose} disabled={busy}>{L("取消", "Cancel")}</button>
+        <button className="primary" onClick={() => void handleSend(false)} disabled={busy || !canSend}>{busy ? L("发送中…", "Sending…") : L("发送", "Send")}</button>
+      </footer>
     </div>
   );
+
+  if (inline) return card;
+  return <div className="compose-overlay" onClick={onClose}>{card}</div>;
 }

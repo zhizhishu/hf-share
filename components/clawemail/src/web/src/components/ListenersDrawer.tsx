@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import type { ListenerSnapshot } from "../api";
+import { isListenerLive, listenerStatus, type ListenerSnapshot } from "../api";
 import { usePrefs } from "../i18n";
 import { parseServerTime } from "../time";
 
@@ -19,8 +19,8 @@ function fmt(value?: string | null): string {
 }
 
 function statusToTag(status: string): "ok" | "muted" | "danger" {
-  if (status === "running" || status === "open") return "ok";
-  if (status === "error" || status === "closed") return "danger";
+  if (status === "connected" || status === "running" || status === "open") return "ok";
+  if (status === "stopped" || status === "closed" || status === "error") return "danger";
   return "muted";
 }
 
@@ -61,15 +61,19 @@ export function ListenersDrawer({ open, busy, items, onClose, onRefresh }: Props
           ) : (
             <div className="listeners-grid stagger">
               {items.map((item) => {
-                const tag = statusToTag(item.status);
-                const live = item.status === "running" || item.status === "open";
+                const status = listenerStatus(item);
+                const tag = statusToTag(status);
+                const live = isListenerLive(item);
+                const err = item.lastError || item.error;
+                const retry = item.retry ?? 0;
                 return (
                   <div className="listener-card" key={item.email}>
                     <div className="top">
                       <div className="em">{item.email}</div>
                       <span className={`tag ${tag}`}>
                         <span className={`dot ${live ? "live" : tag === "danger" ? "danger" : ""}`} />
-                        {item.status}
+                        {status}
+                        {status === "retrying" && retry > 0 ? ` · ${retry}` : ""}
                       </span>
                     </div>
                     <dl>
@@ -77,10 +81,10 @@ export function ListenersDrawer({ open, busy, items, onClose, onRefresh }: Props
                       <dd>{fmt(item.startedAt)}</dd>
                       <dt>{t("lis.field.lastEvt")}</dt>
                       <dd>{fmt(item.lastEventAt)}</dd>
-                      {item.error ? (
+                      {err ? (
                         <>
                           <dt>{t("lis.field.error")}</dt>
-                          <dd style={{ color: "var(--danger)" }}>{item.error}</dd>
+                          <dd style={{ color: "var(--danger)" }}>{err}</dd>
                         </>
                       ) : null}
                     </dl>

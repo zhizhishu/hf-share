@@ -1,11 +1,15 @@
 import { useEffect, useState } from "react";
 import {
   accessAction,
+  AI_CONFIG_CHANGED_EVENT,
+  clearAiConfig,
+  extBaseUrl,
   fetchAccess,
   fetchAiConfig,
   fetchAiModels,
   fetchExtConfig,
   fetchSecrets,
+  notifyAiConfigChanged,
   saveAiConfig,
   saveExtConfig,
   type AccessState,
@@ -66,10 +70,12 @@ export function SettingsView({
   const [extWebhook, setExtWebhook] = useState("");
   const [extLimit, setExtLimit] = useState("");
   const [showExtDocs, setShowExtDocs] = useState(false);
-  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  // 出口地址必须是「绝对 origin + 规范化 API_BASE + ext.pathPrefix」。
+  // 旧实现只拼 origin + pathPrefix，挂在 /clawemail 下会漏前缀（显示 https://host/ext）。
+  const extBase = extBaseUrl(ext?.pathPrefix);
 
   function extDocsText(): string {
-    const base = origin + (ext?.pathPrefix || "/ext");
+    const base = extBase;
     const dom0 = ext?.domains?.[0] || "claw.163.com";
     const site = ext?.sitePassword ? ' -H "x-custom-auth: <站点口令>"' : "";
     return [
@@ -127,9 +133,16 @@ export function SettingsView({
   }, []);
 
   async function saveExtAdvanced() {
+    // 发信日限额是防滥用门：空/小数/负数/NaN 绝不能默默变成 0(=不限)。
+    const rawLimit = extLimit.trim();
+    const parsedLimit = /^\d+$/.test(rawLimit) ? Number(rawLimit) : Number.NaN;
+    if (!rawLimit || !Number.isFinite(parsedLimit) || parsedLimit < 0) {
+      onError(L("发信日限额必须是非负整数（0 = 不限）；当前输入未提交。", "Daily send limit must be a non-negative integer (0 = unlimited); current input was not submitted."));
+      return;
+    }
     setExtBusy(true);
     try {
-      const c = await saveExtConfig({ webhookUrl: extWebhook.trim(), sendLimit: Number(extLimit) || 0 });
+      const c = await saveExtConfig({ webhookUrl: extWebhook.trim(), sendLimit: parsedLimit });
       setExt(c); setExtWebhook(c.webhookUrl || ""); setExtLimit(String(c.sendLimit ?? ""));
       onStatus(L("出口设置已保存", "Egress settings saved"));
     } catch (e) {
@@ -257,6 +270,7 @@ export function SettingsView({
     try {
       const c = await saveAiConfig({ baseUrl: aiBase.trim(), model: aiModel.trim(), apiKey: aiKey || undefined });
       setAi(c); setAiKey("");
+      notifyAiConfigChanged();
       onStatus(L("已保存 AI 配置", "AI config saved"));
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
@@ -264,6 +278,32 @@ export function SettingsView({
       setAiBusy(false);
     }
   }
+
+  async function clearAi() {
+    if (!confirm(L("清除 AI 配置？气泡将回到未配置状态（已保存的 key 会被删除）。", "Clear AI config? The bubble returns to unconfigured and the stored key is removed."))) return;
+    setAiBusy(true);
+    try {
+      const c = await clearAiConfig();
+      setAi(c); setAiBase(c.baseUrl || ""); setAiModel(c.model || ""); setAiKey("");
+      notifyAiConfigChanged();
+      onStatus(L("AI 配置已清除", "AI config cleared"));
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  // 气泡里保存/清除 AI 配置后，设置页也要同步（同一个服务端配置，不能两套缓存）。
+  useEffect(() => {
+    const refresh = () => {
+      fetchAiConfig()
+        .then((c) => { setAi(c); setAiBase(c.baseUrl || ""); setAiModel(c.model || ""); })
+        .catch(() => { /* 保留当前输入，不覆盖用户正在编辑的内容 */ });
+    };
+    window.addEventListener(AI_CONFIG_CHANGED_EVENT, refresh);
+    return () => window.removeEventListener(AI_CONFIG_CHANGED_EVENT, refresh);
+  }, []);
 
   return (
     <div
@@ -327,6 +367,9 @@ export function SettingsView({
             <input type="password" value={aiKey} onChange={(e) => setAiKey(e.target.value)} placeholder="sk-…" autoComplete="new-password" />
           </label>
           <div className="settings-form-foot">
+            <button className="mini-link" onClick={clearAi} disabled={aiBusy || !ai?.configured}>
+              {L("清除配置", "clear config")}
+            </button>
             <span style={{ flex: 1 }} />
             <button className="primary" onClick={saveAi} disabled={aiBusy || !aiBase.trim()}>
               {aiBusy ? L("保存中…", "saving…") : L("保存", "Save")}
@@ -345,7 +388,7 @@ export function SettingsView({
         </div>
         {ext && (
           <div className="secret-list">
-            {copyRow("ext-url", L("服务地址（客户端的 API 地址）", "Service URL (client API base)"), origin + ext.pathPrefix)}
+            {copyRow("ext-url", L("服务地址（客户端的 API 地址）", "Service URL (client API base)"), extBase)}
             {copyRow("ext-domains", L("可用域名（建址用，可多个）", "Domains (for creating addresses)"), ext.domains.join("  ·  ") || null)}
             {secretRow("ext-admin", L("后台口令 · x-admin-auth", "Admin token · x-admin-auth"), ext.adminToken)}
             {/* 站点口令：已设→遮罩查看(👁/复制)；未设→状态行。设置/修改走下面写入框，清除走按钮。 */}

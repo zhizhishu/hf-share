@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { fetchExtConfig, type ExtConfig } from "../api";
+import { apiUrl, fetchExtConfig, type ExtConfig } from "../api";
 import { usePrefs } from "../i18n";
 
 type Props = {
@@ -9,7 +9,21 @@ type Props = {
   onStatus: (msg: string) => void;
 };
 
-const origin = typeof window !== "undefined" ? window.location.origin : "";
+/**
+ * Egress base for the docs. It must follow the deployment prefix: under /clawemail the
+ * endpoints live at /clawemail/ext, not /ext. apiUrl() owns VITE_API_BASE (api.ts:89-92);
+ * the page origin only makes the printed URL copy-pasteable and is never concatenated with
+ * the path prefix by hand.
+ */
+function extBase(ext: ExtConfig | null): string {
+  const path = apiUrl(ext?.pathPrefix || "/ext");
+  if (typeof window === "undefined") return path;
+  try {
+    return new URL(path, window.location.origin).toString().replace(/\/$/, "");
+  } catch {
+    return path;
+  }
+}
 
 type Block =
   | { kind: "p"; text: string }
@@ -20,7 +34,7 @@ type Block =
 type Section = { id: string; title: string; desc?: string; blocks: Block[] };
 
 function buildSections(ext: ExtConfig | null): Section[] {
-  const base = origin + (ext?.pathPrefix || "/ext");
+  const base = extBase(ext);
   const dom0 = ext?.domains?.[0] || "claw.163.com";
   const site = ext?.sitePassword ? ' -H "x-custom-auth: <站点口令>"' : "";
   const admin = '-H "x-admin-auth: <后台口令>"';
