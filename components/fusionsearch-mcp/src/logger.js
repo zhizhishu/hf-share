@@ -6,12 +6,13 @@ import { sanitizeErrorMessage } from './providerHealth.js';
 const DEFAULT_LIMIT = 120;
 const MAX_MEMORY_ENTRIES = 500;
 const scopes = new Set(['app', 'admin', 'admin-test', 'config', 'hf-secrets', 'keys', 'monitoring', 'perplexity', 'probe', 'providers', 'security', 'server', 'supabase']);
-const providers = new Set(['libresearch', 'search2api', 'grok', 'tavily', 'firecrawl', 'perplexity', 'serper', 'exa', 'all']);
+const providers = new Set(['libresearch', 'search2api', 'apimodel', 'grok', 'tavily', 'firecrawl', 'perplexity', 'serper', 'exa', 'all']);
 const statuses = new Set(['up', 'down', 'warning', 'paused', 'ok', 'failed']);
 const phases = new Set(['start', 'result', 'finish', 'skipped']);
 const sources = new Set(['config-check', 'probe', 'runtime']);
-const actions = new Set(['configuration', 'search', 'models', 'initialize', 'scrape', 'pool', 'health', 'call', 'batch', 'search-sh', 'search2api-status', 'grok', 'tavily-search', 'tavily-fetch', 'fusion-fetch', 'firecrawl-fetch', 'fusion-map', 'perplexity', 'serper', 'exa', 'fusion-models']);
-const reasons = new Set(['passed', 'not_configured', 'configuration_only', 'auth_error', 'forbidden', 'billing_required', 'rate_limited', 'upstream_error', 'timeout', 'network_error', 'invalid_response', 'empty_response', 'empty_pool', 'pool_unverified', 'provider_error', 'invalid_input', 'operation_failed', 'models_only', 'handshake_only', 'pool_only']);
+const actions = new Set(['configuration', 'search', 'models', 'initialize', 'scrape', 'pool', 'health', 'call', 'batch', 'search-sh', 'search2api-status', 'apimodel', 'grok', 'tavily-search', 'tavily-fetch', 'fusion-fetch', 'firecrawl-fetch', 'fusion-map', 'perplexity', 'serper', 'exa', 'fusion-models']);
+const reasons = new Set(['passed', 'not_configured', 'configuration_only', 'auth_error', 'forbidden', 'billing_required', 'rate_limited', 'upstream_error', 'timeout', 'network_error', 'invalid_response', 'empty_response', 'empty_pool', 'pool_unverified', 'provider_error', 'invalid_input', 'operation_failed', 'models_only', 'handshake_only', 'pool_only',
+  'config_error', 'quality_error', 'parameter_error', 'parse_error', 'runtime_error', 'fallback_used']);
 const numbers = ['responseTimeMs', 'httpStatus', 'count', 'uptime24hSamples', 'runtime24hSamples', 'probe24hSamples'];
 const listeners = new Set();
 const entries = [];

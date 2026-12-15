@@ -23,7 +23,14 @@ const defaults = { channels: 'libresearch', status: 'monitoring', access: 'clien
 const providers = {
   libresearch: { name: 'LibreSearch', purpose: '检索通用网页，不抓取正文。', fields: { searchEndpoint: 'searchEndpoint', categories: 'defaultParams.categories', language: 'defaultParams.language', safesearch: 'defaultParams.safesearch', timeRange: 'defaultParams.time_range' }, keys: [] },
   search2api: { name: 'Search-2api', purpose: '用于对话检索；重要结论应交叉核对。', fields: { searchShEndpoint: 'searchShChatEndpoint' }, keys: ['search2apiBearer', 'search2apiCookie'] },
-  grok: { name: 'Grok', purpose: '综合多个来源的证据，不替代独立网页检索。', fields: { grokApiUrl: 'fusion.grokApiUrl', grokModel: 'fusion.grokModel' }, keys: ['grokApiKey'] },
+  apimodel: {
+    name: 'API Model', purpose: '原生联网搜索，并交叉核对各渠道证据后汇总。',
+    fields: {
+      apiModelUrl: 'fusion.apiModelUrl', apiModel: 'fusion.apiModel', apiModelWebSearch: 'fusion.apiModelWebSearch',
+      apiModelFallbackUrl: 'fusion.apiModelFallbackUrl', apiModelFallbackModel: 'fusion.apiModelFallbackModel'
+    },
+    keys: ['apiModelKey', 'apiModelFallbackKey'], billed: true
+  },
   tavily: { name: 'Tavily', purpose: '检索、抽取正文或查看站点地图；避免无节制批量调用。', fields: { tavilyEnabled: 'fusion.tavilyEnabled', tavilyProvider: 'fusion.tavilyProvider', tavilyApiUrl: 'fusion.tavilyApiUrl', tavilyMcpUrl: 'fusion.tavilyMcpUrl', tavilyMcpSearchTool: 'fusion.tavilyMcpSearchTool', tavilyMcpExtractTool: 'fusion.tavilyMcpExtractTool', tavilyMcpMapTool: 'fusion.tavilyMcpMapTool' }, keys: ['tavilyApiKey', 'tavilyMcpToken'], billed: true },
   firecrawl: { name: 'Firecrawl', purpose: '用于抓取正文，不是搜索引擎。', fields: { firecrawlApiUrl: 'fusion.firecrawlApiUrl' }, keys: ['firecrawlApiKey'], billed: true },
   perplexity: { name: 'Perplexity', purpose: '用于带来源的问答；登录凭据过期后需更新。', fields: { perplexityModelSelect: 'perplexityModel' }, keys: [] },
@@ -31,27 +38,33 @@ const providers = {
   exa: { name: 'Exa', purpose: '按语义查找相关网页，适合补充关键词检索。', fields: { exaApiUrl: 'exa.exaApiUrl' }, keys: ['exaApiKey'], billed: true }
 };
 const ids = Object.keys(providers);
-const providerRoles = { libresearch: '网页检索', search2api: '对话检索', grok: '汇总大脑', tavily: '搜索与正文', firecrawl: '网页抓取', perplexity: '研究问答', serper: '搜索索引', exa: '语义搜索' };
+const providerRoles = { libresearch: '网页检索', search2api: '对话检索', apimodel: '联网与汇总大脑', tavily: '搜索与正文', firecrawl: '网页抓取', perplexity: '研究问答', serper: '搜索索引', exa: '语义搜索' };
 const providerRole = (id, item) => item?.profile?.typeZh || providerRoles[id];
 const pairedGroups = ['access', 'security'];
 const aliases = {
   libresearch: 'channels:libresearch', search2api: 'channels:search2api', fusion: 'channels:keys', keys: 'channels:keys',
-  grok: 'channels:grok', prompt: 'channels:prompt', tavily: 'channels:tavily', firecrawl: 'channels:firecrawl',
-  preview: 'tests:libresearch-test', search: 'tests:libresearch-test', 'fusion-test': 'tests:grok-test', fetch: 'tests:tavily-test',
+  apimodel: 'channels:apimodel', prompt: 'channels:prompt', tavily: 'channels:tavily', firecrawl: 'channels:firecrawl',
+  preview: 'tests:libresearch-test', search: 'tests:libresearch-test', 'fusion-test': 'tests:apimodel-test', fetch: 'tests:tavily-test',
   runtime: 'status:runtime', monitoring: 'status:monitoring'
 };
 // Restrict reveal to previously exposed key-center rows, excluding management and pool credentials.
-const revealIds = new Set(['libresearchEndpoint', 'search2apiBearer', 'search2apiCookie', 'search2apiBaseUrl', 'searxngEngineProxy', 'searxngProxy', 'grokApiUrl', 'grokModel', 'grokApiKey', 'tavilyApiKey', 'tavilyMcpToken', 'firecrawlApiKey', 'serperApiUrl', 'serperApiKey', 'exaApiUrl', 'exaApiKey', 'mcpAuthToken']);
+const revealIds = new Set(['libresearchEndpoint', 'search2apiBearer', 'search2apiCookie', 'search2apiBaseUrl', 'searxngEngineProxy', 'searxngProxy', 'apiModelUrl', 'apiModel', 'apiModelKey', 'apiModelFallbackUrl', 'apiModelFallbackModel', 'tavilyApiKey', 'tavilyMcpToken', 'firecrawlApiKey', 'serperApiUrl', 'serperApiKey', 'exaApiUrl', 'exaApiKey', 'mcpAuthToken']);
 const keyMeta = {
   search2apiBearer: ['接口访问密钥', true], search2apiCookie: ['上游登录 Cookie', false, true],
-  grokApiKey: ['Grok 访问密钥', true], tavilyApiKey: ['官方接口密钥', true], tavilyMcpToken: ['转接服务令牌', true],
+  apiModelKey: ['API Model 访问密钥', true], apiModelFallbackKey: ['API Model 备用密钥（仅写入）', true],
+  tavilyApiKey: ['官方接口密钥', true], tavilyMcpToken: ['转接服务令牌', true],
   firecrawlApiKey: ['Firecrawl 访问密钥', true], serperApiKey: ['Serper 访问密钥', true], exaApiKey: ['Exa 访问密钥', true],
   search2apiBaseUrl: ['Search-2api 代理出口', false, true], searxngEngineProxy: ['LibreSearch 引擎代理', false, true],
   searxngProxy: ['LibreSearch 全局代理', false, true], adminToken: ['管理口令', false], mcpAuthToken: ['MCP 访问密钥', true]
 };
-const hfVariables = { grokApiUrl: 'GROK_API_URL', grokModel: 'GROK_MODEL', serperApiUrl: 'SERPER_API_URL', exaApiUrl: 'EXA_API_URL' };
+const hfVariables = {
+  apiModelUrl: 'API_MODEL_URL', apiModel: 'API_MODEL', apiModelWebSearch: 'API_MODEL_WEB_SEARCH',
+  apiModelFallbackUrl: 'API_MODEL_FALLBACK_URL', apiModelFallbackModel: 'API_MODEL_FALLBACK_MODEL',
+  serperApiUrl: 'SERPER_API_URL', exaApiUrl: 'EXA_API_URL'
+};
 const hfKeyNames = {
-  search2apiBearer: 'SEARCH_SH_API_KEY', search2apiCookie: 'SEARCH_SH_COOKIE', grokApiKey: 'GROK_API_KEY',
+  search2apiBearer: 'SEARCH_SH_API_KEY', search2apiCookie: 'SEARCH_SH_COOKIE', apiModelKey: 'API_MODEL_KEY',
+  apiModelFallbackKey: 'API_MODEL_FALLBACK_KEY',
   tavilyApiKey: 'TAVILY_API_KEY', tavilyMcpToken: 'TAVILY_MCP_TOKEN', firecrawlApiKey: 'FIRECRAWL_API_KEY',
   serperApiKey: 'SERPER_API_KEY', exaApiKey: 'EXA_API_KEY', search2apiBaseUrl: 'SEARCH_SH_BASE_URL',
   searxngEngineProxy: 'SEARXNG_ENGINE_PROXY_URL', searxngProxy: 'SEARXNG_PROXY_URL', adminToken: 'ADMIN_TOKEN', mcpAuthToken: 'MCP_AUTH_TOKEN',
@@ -77,7 +90,7 @@ let statusRead = 0;
 let configRead = 0;
 let reveal = null;
 let activeWrite = false;
-let modelOptions = ['grok-4.7', 'grok-4.6'];
+let modelOptions = ['muse-ember-1.1', 'gpt-6-luna', 'gpt-5.6-luna'];
 let toastTimer;
 let nextCredentialEditor = 0;
 let activeProbe = null;
@@ -426,7 +439,7 @@ function setField(name, value) {
     node.value = value == null ? '' : String(value);
   }
   if (name === 'tavilyProvider') renderTavily();
-  if (name === 'grokModel') renderGrok();
+  if (name === 'apiModel') renderApiModel();
 }
 
 function readinessLabel(value) {
@@ -457,7 +470,7 @@ function renderPersistence(flags) {
 }
 
 function readConfig(cfg, { initial = false } = {}) {
-  const mappings = [...Object.values(providers).map((row) => row.fields), { grokSystemPrompt: 'fusion.grokSystemPrompt' }];
+  const mappings = [...Object.values(providers).map((row) => row.fields), { apiModelSystemPrompt: 'fusion.apiModelSystemPrompt' }];
   for (const mapping of mappings) for (const [name, path] of Object.entries(mapping)) {
     const node = byId(name);
     const previous = baseline.get(name);
@@ -482,13 +495,13 @@ function readConfig(cfg, { initial = false } = {}) {
   text('search2apiProjectUrl', cfg.searchShProjectUrl || '未配置');
   text('search2apiBaseUrl', cfg.searchShBaseUrl || '未配置');
   text('keyState', cfg.hasSearchShApiKey ? '已配置' : '未配置');
-  const sources = [['Grok', cfg.fusion?.hasGrokApiKey], ['Tavily', cfg.fusion?.hasTavilyCredentials], ['Firecrawl', cfg.fusion?.hasFirecrawlApiKey], ['Perplexity', cfg.perplexityConfigured], ['Serper', cfg.serper?.hasSerperAccess], ['Exa', cfg.exa?.hasExaAccess]];
+  const sources = [['API Model', cfg.fusion?.hasApiModelKey], ['Tavily', cfg.fusion?.hasTavilyCredentials], ['Firecrawl', cfg.fusion?.hasFirecrawlApiKey], ['Perplexity', cfg.perplexityConfigured], ['Serper', cfg.serper?.hasSerperAccess], ['Exa', cfg.exa?.hasExaAccess]];
   text('fusionKeyState', sources.filter(([, configured]) => configured).map(([name]) => name).join('、') || '暂无');
   text('perplexityCookieState', cfg.perplexityCookieConfigured ? '已配置（不显示明文）' : '未配置');
   text('perplexityConfiguredState', cfg.perplexityConfigured ? '已配置' : '未配置');
-  const grokEnv = ['grokApiUrl', 'grokModel'].filter((id) => cfg.envOverrides?.[id]);
-  byId('grokEnvLock').hidden = !grokEnv.length;
-  text('grokEnvLock', '当前地址或模型由托管设置提供；未确认写回的更改，重启后可能被覆盖。');
+  const apiModelEnv = Object.keys(providers.apimodel.fields).filter((id) => cfg.envOverrides?.[id]);
+  byId('apiModelEnvLock').hidden = !apiModelEnv.length;
+  text('apiModelEnvLock', '部分设置来自环境变量。若未成功写回，重启后可能恢复原值。');
   applyKeyStatus(cfg.keyStatus || []);
   $$('.sync-options').forEach((node) => node.dispatchEvent(new Event('hf-readiness')));
   const legacyTokenField = byId('securityHfTokenField');
@@ -526,7 +539,7 @@ async function saveWorkspace(section, current) {
   if (changed.some((id) => {
     const node = byId(id);
     const value = readValue(node);
-    if (!value) return id === 'grokModel' || id === 'searchEndpoint';
+    if (!value) return id === 'apiModel' || id === 'searchEndpoint';
     return node.type === 'url' && !validHttpUrl(value);
   })) {
     report.textContent = '请检查必填地址或模型顺序。';
@@ -553,7 +566,7 @@ async function saveWorkspace(section, current) {
       const acknowledged = configNames.filter((id) => {
         const actual = fieldValue(mapping[id], response);
         const sent = readValue(byId(id));
-        const normalizesEmpty = ['grokSystemPrompt', 'tavilyApiUrl', 'firecrawlApiUrl', 'serperApiUrl', 'exaApiUrl'].includes(id);
+        const normalizesEmpty = ['apiModelSystemPrompt', 'tavilyApiUrl', 'firecrawlApiUrl', 'serperApiUrl', 'exaApiUrl'].includes(id);
         return actual !== undefined && (actual === sent || (sent === '' && normalizesEmpty));
       });
       for (const id of acknowledged) {
@@ -576,7 +589,8 @@ async function saveWorkspace(section, current) {
       for (const edit of keyEdits) {
         const outcome = describeEdit(edit, reply);
         const view = editors.find((row) => row.id === edit.id);
-        messages.push(`${view?.title.textContent || (edit.id === 'grokModel' ? '模型顺序' : '接口地址')}：${outcome.message}。`);
+        const label = view?.title.textContent || byId(edit.id)?.closest('label')?.querySelector('span')?.textContent || '接口设置';
+        messages.push(`${label}：${outcome.message}。`);
         if (outcome.retain) retainToken = true;
         else if (view) view.closeEditor();
         if (!view && reply.changed?.includes(edit.id)) {
@@ -619,17 +633,17 @@ function renderTavily() {
   $$('[data-tavily-provider-panel]').forEach((panel) => { panel.hidden = panel.dataset.tavilyProviderPanel !== provider; });
 }
 
-function grokChain() { return [...new Set(byId('grokModel').value.split(',').map((model) => model.trim()).filter(Boolean))]; }
+function apiModelChain() { return [...new Set(byId('apiModel').value.split(',').map((model) => model.trim()).filter(Boolean))]; }
 
-function renderGrok() {
-  const chain = grokChain();
+function renderApiModel() {
+  const chain = apiModelChain();
   const edit = (next, focusIndex) => {
     if (activeWrite) return;
-    byId('grokModel').value = next.join(',');
-    renderGrok();
-    if (focusIndex !== undefined) (byId('grokChainList').children[focusIndex]?.querySelector('button:not([disabled])') || byId('grokModel')).focus();
+    byId('apiModel').value = next.join(',');
+    renderApiModel();
+    if (focusIndex !== undefined) (byId('apiModelChainList').children[focusIndex]?.querySelector('button:not([disabled])') || byId('apiModel')).focus();
   };
-  byId('grokChainList').replaceChildren(...chain.map((model, i) => {
+  byId('apiModelChainList').replaceChildren(...chain.map((model, i) => {
     const item = make('li', '', 'chain-item');
     const ops = make('span', '', 'chain-ops');
     for (const [label, delta] of [['上移', -1], ['下移', 1], ['移除', 0]]) {
@@ -647,17 +661,17 @@ function renderGrok() {
     item.append(make('span', String(i + 1), 'chain-rank'), make('span', model, 'chain-name'), make('span', i ? '备用' : '主模型', 'chain-tag'), ops);
     return item;
   }));
-  byId('grokModelList').replaceChildren(...[...new Set([...chain, ...modelOptions])].map((model) => {
+  byId('apiModelList').replaceChildren(...[...new Set([...chain, ...modelOptions])].map((model) => {
     const chosen = chain.includes(model);
     const option = button(model, `model-card${chosen ? ' active' : ''}`);
     option.setAttribute('aria-pressed', String(chosen));
     option.addEventListener('click', () => {
       edit(chosen ? chain.filter((entry) => entry !== model) : [...chain, model]);
-      [...byId('grokModelList').children].find((node) => node.textContent === model)?.focus();
+      [...byId('apiModelList').children].find((node) => node.textContent === model)?.focus();
     });
     return option;
   }));
-  text('grokModelHint', chain.length ? `当前顺序 ${chain.length} 个模型，首个优先。` : '请选择至少一个模型。');
+  text('apiModelHint', chain.length ? `当前顺序 ${chain.length} 个模型，首个优先。` : '请选择至少一个模型。');
 }
 
 const statusLabels = { up: '正常', warning: '待确认', down: '异常', paused: '未启用', cooldown: '暂停重试', configured: '配置已检查，尚未实测', unknown: '还未检查' };
@@ -1229,10 +1243,17 @@ const tests = {
     text('search2apiRuntimeState', runtime);
     return [responseLine(upstream, runtime), '此检查不是对话实测，不能确认登录 Cookie。'];
   }],
-  testGrokFromPreview: ['grok', () => ({ ...query('testGrokQuery'), extraSources: 2, model: byId('testGrokOverride').checked ? readValue(byId('grokModel')) || undefined : undefined }), (p) => [responseLine(p.model && `模型 ${safeText(p.model, 100)}`), [p.answer, p.content, p.text, p.summary].find((value) => typeof value === 'string')]],
-  listGrokModelsFromTests: ['/api/admin/fusion/models', null, (p) => {
+  testApiModelFromPreview: ['/api/admin/test/apimodel', () => ({
+    ...query('testApiModelQuery'), extraSources: 2, webSearch: byId('testApiModelWebSearch').checked,
+    model: byId('testApiModelOverride').checked ? readValue(byId('apiModel')) || undefined : undefined
+  }), (p) => [
+    responseLine(p.model && `模型 ${safeText(p.model, 100)}`, p.protocol === 'responses' ? 'Responses' : 'Chat',
+      p.telemetry?.webSearchCalls > 0 ? '收到联网事件' : p.webSearchUsed ? '已请求联网，未确认调用' : '未使用原生联网'),
+    [p.answer, p.content, p.text, p.summary].find((value) => typeof value === 'string')
+  ]],
+  listApiModelsFromTests: ['/api/admin/apimodel/models', null, (p) => {
     modelOptions = (p.models || []).filter((item) => typeof item === 'string');
-    renderGrok();
+    renderApiModel();
     return [`网关返回 ${modelOptions.length} 个候选模型`, modelOptions.join('\n')];
   }],
   testTavilySearch: ['tavily-search', () => ({ ...query('testTavilyQuery'), maxResults: 5 }), (p) => [number(p.resultCount, ' 条结果'), (p.results || []).slice(0, 5).map((item) => safeText(item.title, 100)).filter(Boolean).join('\n')]],
@@ -1459,8 +1480,8 @@ function prepareLayout() {
     $('.panel-stage').append(pair);
   }
   byId('persistenceStatus').after(persistenceSpecs());
-  for (const id of ['auditSearch2api', 'testGrok', 'listGrokModels', 'savePerplexityModel', 'testPerplexity', 'testSerper', 'testExa']) byId(id)?.closest('.test-row')?.remove();
-  for (const id of ['keysWriteHfRow', 'keysHfTokenField', 'keysHfReady', 'keyStatusHint', 'syncGrokHfSecrets', 'grokHfTokenField', 'grokHfReady']) {
+  for (const id of ['auditSearch2api', 'testApiModel', 'listApiModels', 'savePerplexityModel', 'testPerplexity', 'testSerper', 'testExa']) byId(id)?.closest('.test-row')?.remove();
+  for (const id of ['keysWriteHfRow', 'keysHfTokenField', 'keysHfReady', 'keyStatusHint', 'syncApiModelHfSecrets', 'apiModelHfTokenField', 'apiModelHfReady']) {
     const node = byId(id);
     (node?.closest('label') || node)?.remove();
   }
@@ -1468,7 +1489,7 @@ function prepareLayout() {
   for (const id of [...ids, 'prompt']) {
     const panel = panelMap.get(`channels:${id}`);
     const spec = providers[id];
-    const section = { mapping: spec?.fields || { grokSystemPrompt: 'fusion.grokSystemPrompt' }, editors: [], report: live(), save: button(id === 'prompt' ? '保存汇总提示词' : '保存本渠道修改', 'primary-button') };
+    const section = { mapping: spec?.fields || { apiModelSystemPrompt: 'fusion.apiModelSystemPrompt' }, editors: [], report: live(), save: button(id === 'prompt' ? '保存汇总提示词' : '保存本渠道修改', 'primary-button') };
     section.save.disabled = true;
     const settings = spec ? make('section', '', 'channel-settings') : panel;
     let testColumn;
@@ -1520,7 +1541,7 @@ function prepareLayout() {
     }
     const keyGrid = make('div', '', 'key-status-grid');
     for (const key of spec?.keys || []) {
-      const view = createKeyView(key, { edit: true, revealable: true });
+      const view = createKeyView(key, { edit: true, revealable: revealIds.has(key) });
       section.editors.push(view);
       keyGrid.append(view.card);
     }
@@ -1540,7 +1561,7 @@ function prepareLayout() {
     if (!spec) continue;
     const testArea = $(`[data-group-panel="tests"][data-view-panel="${id}-test"]`);
     const title = $('.panel-title', testArea);
-    title.replaceWith(make('h3', '就地测试'));
+    title.replaceWith(make('h3', id === 'apimodel' ? 'API Model 实测' : '就地测试'));
     testArea.hidden = false;
     testArea.className = 'provider-test';
     testArea.removeAttribute('data-group-panel');
@@ -1564,9 +1585,9 @@ function prepareLayout() {
     bindTests(testArea);
   }
   const keyGrid = byId('keyStatusGrid');
-  for (const id of ['libresearchEndpoint', 'search2apiBearer', 'search2apiCookie', 'search2apiBaseUrl', 'searxngEngineProxy', 'searxngProxy', 'grokApiUrl', 'grokModel', 'grokApiKey', 'tavilyApiKey', 'tavilyMcpToken', 'firecrawlApiKey', 'perplexityTokenConfig', 'perplexityApiKey', 'serperApiUrl', 'serperApiKey', 'exaApiUrl', 'exaApiKey', 'adminToken', 'mcpAuthToken']) {
+  for (const id of ['libresearchEndpoint', 'search2apiBearer', 'search2apiCookie', 'search2apiBaseUrl', 'searxngEngineProxy', 'searxngProxy', 'apiModelUrl', 'apiModel', 'apiModelKey', 'apiModelFallbackUrl', 'apiModelFallbackModel', 'apiModelFallbackKey', 'tavilyApiKey', 'tavilyMcpToken', 'firecrawlApiKey', 'perplexityTokenConfig', 'perplexityApiKey', 'serperApiUrl', 'serperApiKey', 'exaApiUrl', 'exaApiKey', 'adminToken', 'mcpAuthToken']) {
     const proxy = ['search2apiBaseUrl', 'searxngEngineProxy', 'searxngProxy'].includes(id);
-    const label = { libresearchEndpoint: 'LibreSearch 地址', grokApiUrl: 'Grok 接口地址', grokModel: 'Grok 模型顺序', serperApiUrl: 'Serper 接口地址', exaApiUrl: 'Exa 接口地址', perplexityTokenConfig: 'Perplexity Cookie 池', perplexityApiKey: 'Perplexity 内部池访问密钥', adminToken: '管理口令' }[id] || keyMeta[id]?.[0];
+    const label = { libresearchEndpoint: 'LibreSearch 地址', apiModelUrl: 'API Model 接口地址', apiModel: 'API Model 模型顺序', apiModelFallbackUrl: 'API Model 备用地址', apiModelFallbackModel: 'API Model 备用模型顺序', serperApiUrl: 'Serper 接口地址', exaApiUrl: 'Exa 接口地址', perplexityTokenConfig: 'Perplexity Cookie 池', perplexityApiKey: 'Perplexity 内部池访问密钥', adminToken: '管理口令' }[id] || keyMeta[id]?.[0];
     const view = createKeyView(id, { label, edit: proxy, revealable: revealIds.has(id) });
     keyGrid.append(view.card);
     if (proxy) {
@@ -1648,7 +1669,7 @@ function refreshFailed(current) {
 prepareLayout();
 bindLogControls();
 showRoute(window.location.hash, false);
-byId('grokModel').addEventListener('input', renderGrok);
+byId('apiModel').addEventListener('input', renderApiModel);
 $$('input[name="tavilyProviderChoice"]').forEach((node) => node.addEventListener('change', () => {
   byId('tavilyProvider').value = node.value;
   renderTavily();
@@ -1696,8 +1717,8 @@ action(byId('checkRuntime'), byId('runtimeCheckHint'), async (current) => {
   text('healthState', health.status === 'ok' ? '进程已响应' : '待确认');
   text('runtimeCheckHint', '已读取进程状态。');
 });
-action(byId('resetGrokPrompt'), workspace.get('prompt').report, () => {
-  byId('grokSystemPrompt').value = '';
+action(byId('resetApiModelPrompt'), workspace.get('prompt').report, () => {
+  byId('apiModelSystemPrompt').value = '';
   workspace.get('prompt').report.textContent = '保存空白提示词后，服务将恢复默认提示词。';
 });
 byId('syncSecurityHfSecrets').addEventListener('change', () => {

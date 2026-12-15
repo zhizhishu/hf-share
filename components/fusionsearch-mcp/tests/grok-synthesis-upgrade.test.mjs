@@ -1,9 +1,9 @@
-// Root-fix upgrade tests for Grok synthesis (offline, mocked fetch only).
+// Root-fix upgrade tests for API Model synthesis (offline, mocked fetch only).
 //
 // Covers:
 //   1. query-relevant excerpting (evidenceExcerpt.js)
 //   2. fused evidence pipeline + budgeted synthesis prompt + Markdown formatting
-//   3. two-tier Grok timeout (TTFB / stream-idle / total cap) with real cancellation
+//   3. two-tier API Model timeout (TTFB / stream-idle / total cap) with real cancellation
 //   4. reasoning_effort default + 400/422 auto-strip + multi-model budget fallback
 //   5. structured degradation classification (reasoning-only / truncated / empty)
 //   6. MCP progress ticks + heartbeats + caller-signal cancellation
@@ -23,11 +23,11 @@ import {
   buildResearchSynthesisPrompt
 } from '../src/fusionOrchestrator.js';
 import {
-  DEFAULT_GROK_REASONING_EFFORT,
-  executeGrokWebSearch,
+  DEFAULT_API_MODEL_REASONING_EFFORT,
+  executeApiModelWebSearch,
   getFusionPublicConfig,
-  grokCandidateBudgetMs,
-  makeGrokError,
+  apiModelCandidateBudgetMs,
+  makeApiModelError,
   normalizeReasoningEffort,
   resolveFusionConfig
 } from '../src/fusionClients.js';
@@ -142,11 +142,11 @@ function endlessSseResponse(signal, { delayMs = 10 } = {}) {
   }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
 }
 
-function grokConfig(overrides = {}) {
+function apiModelConfig(overrides = {}) {
   return {
-    grokApiUrl: 'https://grok.test/v1',
-    grokApiKey: 'fixture-grok-key',
-    grokModel: 'fixture-grok-model',
+    apiModelUrl: 'https://model.test/v1',
+    apiModelKey: 'fixture-api-key',
+    apiModel: 'fixture-api-model',
     ...overrides
   };
 }
@@ -414,16 +414,16 @@ test('formatSmartResearchResult omits the raw ## 证据 dump but keeps result.ev
   const markdown = formatSmartResearchResult(result);
   assert.equal(markdown.includes('## 证据'), false, 'raw multi-provider dump section must be gone');
   assert.equal(markdown.includes('RAW-PROVIDER-DUMP'), false);
-  assert.ok(markdown.includes('## AI 问答摘要（Perplexity / Search-2api）'));
+  assert.ok(markdown.includes('## AI 问答摘要（Perplexity / Search-2api / API Model 联网搜索）'));
   assert.ok(markdown.includes('AI-ONLY-FACT-42'));
   assert.ok(markdown.includes('## 信源'));
   assert.ok(markdown.includes('https://libre-1.example.test/docker-networking'));
   assert.deepEqual(result.evidence, ['## LibreSearch\nRAW-PROVIDER-DUMP'], 'JS evidence array stays untouched');
 });
 
-// --- 3. two-tier Grok timeout + true cancellation ---------------------------
+// --- 3. two-tier API Model timeout + true cancellation ---------------------------
 
-test('active Grok stream emitting reasoning + content across > idleTimeoutMs succeeds', async (t) => {
+test('active API Model stream emitting reasoning + content across > idleTimeoutMs succeeds', async (t) => {
   const original = globalThis.fetch;
   const chunks = [
     // 20 chunks * 20ms ≈ 400-500ms total, well beyond the 250ms idle timeout.
@@ -439,8 +439,8 @@ test('active Grok stream emitting reasoning + content across > idleTimeoutMs suc
   };
   t.after(() => { globalThis.fetch = original; });
 
-  const result = await executeGrokWebSearch({
-    config: grokConfig(),
+  const result = await executeApiModelWebSearch({
+    config: apiModelConfig(),
     query: 'slow synthesis',
     timeoutMs: 5000,
     idleTimeoutMs: 250
@@ -452,7 +452,7 @@ test('active Grok stream emitting reasoning + content across > idleTimeoutMs suc
   assert.equal(capturedSignal?.aborted, false);
 });
 
-test('stalled TTFB yields GROK_TTFB_TIMEOUT, aborts the fetch signal, and never replays non-stream', async (t) => {
+test('stalled TTFB yields API_MODEL_TTFB_TIMEOUT, aborts the fetch signal, and never replays non-stream', async (t) => {
   const original = globalThis.fetch;
   let calls = 0;
   let capturedSignal;
@@ -470,10 +470,10 @@ test('stalled TTFB yields GROK_TTFB_TIMEOUT, aborts the fetch signal, and never 
   t.after(() => { globalThis.fetch = original; });
 
   await assert.rejects(
-    executeGrokWebSearch({ config: grokConfig(), query: 'q', timeoutMs: 1000, idleTimeoutMs: 40 }),
+    executeApiModelWebSearch({ config: apiModelConfig(), query: 'q', timeoutMs: 1000, idleTimeoutMs: 40 }),
     (error) => {
-      assert.equal(error.code, 'GROK_TTFB_TIMEOUT');
-      assert.equal(error.grokReason, 'ttfb_timeout');
+      assert.equal(error.code, 'API_MODEL_TTFB_TIMEOUT');
+      assert.equal(error.apiModelReason, 'ttfb_timeout');
       assert.equal(error.name, 'TimeoutError');
       assert.match(describeProviderFailure(error), /timeout: ttfb/u);
       assert.equal(classifyProviderError(error).errorType, 'timeout');
@@ -484,7 +484,7 @@ test('stalled TTFB yields GROK_TTFB_TIMEOUT, aborts the fetch signal, and never 
   assert.equal(capturedSignal?.aborted, true, 'the fetch abort signal must be aborted');
 });
 
-test('mid-stream stall yields GROK_STREAM_IDLE_TIMEOUT, aborts fetch, and never replays non-stream', async (t) => {
+test('mid-stream stall yields API_MODEL_STREAM_IDLE_TIMEOUT, aborts fetch, and never replays non-stream', async (t) => {
   const original = globalThis.fetch;
   let calls = 0;
   let capturedSignal;
@@ -498,10 +498,10 @@ test('mid-stream stall yields GROK_STREAM_IDLE_TIMEOUT, aborts fetch, and never 
   t.after(() => { globalThis.fetch = original; });
 
   await assert.rejects(
-    executeGrokWebSearch({ config: grokConfig(), query: 'q', timeoutMs: 1000, idleTimeoutMs: 60 }),
+    executeApiModelWebSearch({ config: apiModelConfig(), query: 'q', timeoutMs: 1000, idleTimeoutMs: 60 }),
     (error) => {
-      assert.equal(error.code, 'GROK_STREAM_IDLE_TIMEOUT');
-      assert.equal(error.grokReason, 'stream_idle_timeout');
+      assert.equal(error.code, 'API_MODEL_STREAM_IDLE_TIMEOUT');
+      assert.equal(error.apiModelReason, 'stream_idle_timeout');
       assert.match(describeProviderFailure(error), /stream_idle/u);
       assert.equal(classifyProviderError(error).errorType, 'timeout');
       return true;
@@ -538,9 +538,9 @@ test('mid-stream stall aborts even when the mocked body ignores the abort signal
   t.after(() => { globalThis.fetch = original; });
 
   await assert.rejects(
-    executeGrokWebSearch({ config: grokConfig(), query: 'q', timeoutMs: 1000, idleTimeoutMs: 50 }),
+    executeApiModelWebSearch({ config: apiModelConfig(), query: 'q', timeoutMs: 1000, idleTimeoutMs: 50 }),
     (error) => {
-      assert.equal(error.code, 'GROK_STREAM_IDLE_TIMEOUT');
+      assert.equal(error.code, 'API_MODEL_STREAM_IDLE_TIMEOUT');
       return true;
     }
   );
@@ -548,7 +548,7 @@ test('mid-stream stall aborts even when the mocked body ignores the abort signal
   assert.equal(capturedSignal?.aborted, true);
 });
 
-test('active stream exceeding totalTimeoutMs yields GROK_TOTAL_TIMEOUT and aborts fetch', async (t) => {
+test('active stream exceeding totalTimeoutMs yields API_MODEL_TOTAL_TIMEOUT and aborts fetch', async (t) => {
   const original = globalThis.fetch;
   let capturedSignal;
   let calls = 0;
@@ -561,10 +561,10 @@ test('active stream exceeding totalTimeoutMs yields GROK_TOTAL_TIMEOUT and abort
 
   const startedAt = Date.now();
   await assert.rejects(
-    executeGrokWebSearch({ config: grokConfig(), query: 'q', timeoutMs: 150, idleTimeoutMs: 1000 }),
+    executeApiModelWebSearch({ config: apiModelConfig(), query: 'q', timeoutMs: 150, idleTimeoutMs: 1000 }),
     (error) => {
-      assert.equal(error.code, 'GROK_TOTAL_TIMEOUT');
-      assert.equal(error.grokReason, 'total_timeout');
+      assert.equal(error.code, 'API_MODEL_TOTAL_TIMEOUT');
+      assert.equal(error.apiModelReason, 'total_timeout');
       assert.equal(error.name, 'TimeoutError');
       assert.match(describeProviderFailure(error), /total_cap/u);
       assert.equal(classifyProviderError(error).errorType, 'timeout');
@@ -578,19 +578,19 @@ test('active stream exceeding totalTimeoutMs yields GROK_TOTAL_TIMEOUT and abort
 
 // --- 4. reasoning_effort + model fallback -----------------------------------
 
-test('Grok reasoning_effort defaults to high and config exposes the tuning knobs', async (t) => {
-  assert.equal(DEFAULT_GROK_REASONING_EFFORT, 'high');
+test('API Model reasoning_effort defaults to high and config exposes the tuning knobs', async (t) => {
+  assert.equal(DEFAULT_API_MODEL_REASONING_EFFORT, 'high');
   assert.equal(normalizeReasoningEffort(undefined), 'high');
   assert.equal(normalizeReasoningEffort(''), 'high');
   assert.equal(normalizeReasoningEffort('OFF'), 'off');
   assert.equal(normalizeReasoningEffort('XHigh'), 'xhigh');
   assert.equal(normalizeReasoningEffort('nonsense'), 'high');
-  assert.equal(resolveFusionConfig({}).grokReasoningEffort, 'high');
-  assert.equal(resolveFusionConfig({ grokReasoningEffort: 'off' }).grokReasoningEffort, 'off');
+  assert.equal(resolveFusionConfig({}).apiModelReasoningEffort, 'high');
+  assert.equal(resolveFusionConfig({ apiModelReasoningEffort: 'off' }).apiModelReasoningEffort, 'off');
   const publicConfig = getFusionPublicConfig({});
-  assert.equal(publicConfig.grokReasoningEffort, 'high');
-  assert.equal(publicConfig.grokIdleTimeoutMs, 30_000);
-  assert.equal(publicConfig.grokTotalTimeoutMs, 180_000);
+  assert.equal(publicConfig.apiModelReasoningEffort, 'high');
+  assert.equal(publicConfig.apiModelIdleTimeoutMs, 30_000);
+  assert.equal(publicConfig.apiModelTotalTimeoutMs, 180_000);
 
   const original = globalThis.fetch;
   const bodies = [];
@@ -600,7 +600,7 @@ test('Grok reasoning_effort defaults to high and config exposes the tuning knobs
   };
   t.after(() => { globalThis.fetch = original; });
 
-  const result = await executeGrokWebSearch({ config: grokConfig(), query: 'q' });
+  const result = await executeApiModelWebSearch({ config: apiModelConfig(), query: 'q' });
   assert.equal(bodies.length, 1);
   assert.equal(bodies[0].reasoning_effort, 'high');
   assert.equal(result.content, 'ok answer');
@@ -622,8 +622,8 @@ test('HTTP 400/422 auto-strips reasoning_effort and retries the same candidate o
       }
       return jsonResponse({ choices: [{ message: { content: 'rescued without effort' }, finish_reason: 'stop' }] });
     };
-    const result = await executeGrokWebSearch({
-      config: grokConfig(),
+    const result = await executeApiModelWebSearch({
+      config: apiModelConfig(),
       query: 'q',
       timeoutMs: 20_000,
       reasoningEffort: 'xhigh'
@@ -659,11 +659,11 @@ test('multi-model chain reserves ~72% for the primary and a fast secondary rescu
   };
   t.after(() => { globalThis.fetch = original; });
 
-  assert.equal(grokCandidateBudgetMs(20_000, 0, 2), 14_400, 'primary gets ~72% of the total budget');
-  assert.equal(grokCandidateBudgetMs(20_000, 0, 1), 20_000);
+  assert.equal(apiModelCandidateBudgetMs(20_000, 0, 2), 14_400, 'primary gets ~72% of the total budget');
+  assert.equal(apiModelCandidateBudgetMs(20_000, 0, 1), 20_000);
 
-  const result = await executeGrokWebSearch({
-    config: grokConfig({ grokModel: 'primary-model,secondary-model' }),
+  const result = await executeApiModelWebSearch({
+    config: apiModelConfig({ apiModel: 'primary-model,secondary-model' }),
     query: 'q',
     timeoutMs: 20_000,
     idleTimeoutMs: 40,
@@ -685,14 +685,14 @@ test('multi-model chain reserves ~72% for the primary and a fast secondary rescu
 
 // --- 5. structured degradation ---------------------------------------------
 
-test('Grok reasoning-only / truncated / empty responses classify safely without leaking bodies', async (t) => {
+test('API Model reasoning-only / truncated / empty responses classify safely without leaking bodies', async (t) => {
   const original = globalThis.fetch;
   const store = createProviderHealthStore();
-  const reasoningOnly = makeGrokError('GROK_REASONING_ONLY', 'reasoning_only', 'Grok 仅输出思考过程，未产出正文');
+  const reasoningOnly = makeApiModelError('API_MODEL_REASONING_ONLY', 'reasoning_only', 'API Model 仅输出思考过程，未产出正文');
   for (let index = 0; index < 5; index += 1) {
-    store.recordFailure('grok', 'fp', reasoningOnly);
+    store.recordFailure('apimodel', 'fp', reasoningOnly);
   }
-  assert.equal(store.getCooldown('grok', 'fp').inCooldown, false, 'quality_error must never cool Grok down');
+  assert.equal(store.getCooldown('apimodel', 'fp').inCooldown, false, 'quality_error must never cool API Model down');
 
   t.after(() => { globalThis.fetch = original; });
 
@@ -704,7 +704,7 @@ test('Grok reasoning-only / truncated / empty responses classify safely without 
         `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`,
         'data: [DONE]\n\n'
       ],
-      code: 'GROK_REASONING_ONLY',
+      code: 'API_MODEL_REASONING_ONLY',
       errorType: 'quality_error',
       description: '渠道调用失败（quality_error: reasoning_only，仅思考无正文）'
     },
@@ -714,7 +714,7 @@ test('Grok reasoning-only / truncated / empty responses classify safely without 
         `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'length' }] })}\n\n`,
         'data: [DONE]\n\n'
       ],
-      code: 'GROK_TRUNCATED',
+      code: 'API_MODEL_TRUNCATED',
       errorType: 'quality_error',
       description: '渠道调用失败（quality_error: truncated，长度截断）'
     }
@@ -727,7 +727,7 @@ test('Grok reasoning-only / truncated / empty responses classify safely without 
       return sseResponse(scenario.chunks, { signal: init.signal });
     };
     await assert.rejects(
-      executeGrokWebSearch({ config: grokConfig(), query: 'q', timeoutMs: 2000 }),
+      executeApiModelWebSearch({ config: apiModelConfig(), query: 'q', timeoutMs: 2000 }),
       (error) => {
         assert.equal(error.code, scenario.code, scenario.name);
         assert.equal(classifyProviderError(error).errorType, scenario.errorType, scenario.name);
@@ -746,10 +746,10 @@ test('Grok reasoning-only / truncated / empty responses classify safely without 
     return jsonResponse({});
   };
   await assert.rejects(
-    executeGrokWebSearch({ config: grokConfig(), query: 'q', timeoutMs: 2000 }),
+    executeApiModelWebSearch({ config: apiModelConfig(), query: 'q', timeoutMs: 2000 }),
     (error) => {
-      assert.equal(error.code, 'GROK_EMPTY_RESPONSE');
-      assert.equal(error.grokReason, 'empty_response');
+      assert.equal(error.code, 'API_MODEL_EMPTY_RESPONSE');
+      assert.equal(error.apiModelReason, 'empty_response');
       assert.equal(classifyProviderError(error).errorType, 'provider_error');
       assert.equal(describeProviderFailure(error), '渠道调用失败（provider_error: empty_response，返回空内容）');
       return true;
@@ -757,8 +757,8 @@ test('Grok reasoning-only / truncated / empty responses classify safely without 
   );
   assert.equal(emptyCalls, 2, 'empty SSE may try one non-stream request');
 
-  const leaky = makeGrokError(
-    'GROK_EMPTY_RESPONSE',
+  const leaky = makeApiModelError(
+    'API_MODEL_EMPTY_RESPONSE',
     'empty_response',
     'upstream-body-marker sk-live-secret-token'
   );
@@ -854,20 +854,21 @@ function researchConfig() {
     serperApiUrl: 'https://serper.test',
     serperApiKey: 'fixture-serper-key',
     exaEnabled: false,
-    grokApiUrl: 'https://grok.test/v1',
-    grokApiKey: 'fixture-grok-key',
-    grokModel: 'fixture-grok-model',
-    grokReasoningEffort: 'high'
+    apiModelUrl: 'https://model.test/v1',
+    apiModelKey: 'fixture-api-key',
+    apiModel: 'fixture-api-model',
+    apiModelReasoningEffort: 'high',
+    apiModelWebSearch: 'off'
   };
 }
 
-function researchFetchMock({ grok } = {}) {
+function researchFetchMock({ apiModel } = {}) {
   const rows = searchRows();
-  const grokBodies = [];
-  const grokSignals = [];
+  const apiModelBodies = [];
+  const apiModelSignals = [];
   return {
-    grokBodies,
-    grokSignals,
+    apiModelBodies,
+    apiModelSignals,
     fetch: async (input, init = {}) => {
       const url = new URL(String(input));
       if (url.hostname === 'libre.test') return jsonResponse({ results: rows });
@@ -875,10 +876,10 @@ function researchFetchMock({ grok } = {}) {
       if (url.hostname === 'serper.test') {
         return jsonResponse({ organic: rows.map((row) => ({ title: row.title, link: row.url, snippet: row.content })) });
       }
-      if (url.hostname === 'grok.test') {
-        grokSignals.push(init.signal);
-        grokBodies.push(JSON.parse(init.body));
-        return grok(init);
+      if (url.hostname === 'model.test') {
+        apiModelSignals.push(init.signal);
+        apiModelBodies.push(JSON.parse(init.body));
+        return apiModel(init);
       }
       throw new Error(`unexpected network access in test: ${url}`);
     }
@@ -901,7 +902,7 @@ test('executeSmartResearch emits monotonic MCP progress + heartbeats and stops t
     `data: ${JSON.stringify({ choices: [{ delta: { content: `answer-${index}; ` } }] })}\n\n`
   ));
   const mock = researchFetchMock({
-    grok: (init) => sseResponse(contentChunks, { signal: init.signal, delayMs: 20 })
+    apiModel: (init) => sseResponse(contentChunks, { signal: init.signal, delayMs: 20 })
   });
   globalThis.fetch = mock.fetch;
   t.after(() => { globalThis.fetch = original; });
@@ -916,7 +917,7 @@ test('executeSmartResearch emits monotonic MCP progress + heartbeats and stops t
     healthStore: createProviderHealthStore()
   });
 
-  assert.equal(result.attempts.find((attempt) => attempt.provider === 'grok')?.status, 'up');
+  assert.equal(result.attempts.find((attempt) => attempt.provider === 'apimodel')?.status, 'up');
   assert.match(result.answer, /answer-5/);
   assert.ok(Array.isArray(result.evidence) && result.evidence.length > 0, 'raw evidence stays on the JS result');
 
@@ -931,26 +932,26 @@ test('executeSmartResearch emits monotonic MCP progress + heartbeats and stops t
   assert.ok(messages.every((message) => message.startsWith('[smart_research] ')));
   assert.ok(messages.some((message) => message.includes('搜索开始')));
   assert.ok(messages.some((message) => message.includes('证据管线已构建')));
-  assert.ok(messages.some((message) => message.includes('Grok 汇总开始')));
-  assert.ok(messages.some((message) => message.includes('Grok 汇总完成')));
-  assert.ok(messages.some((message) => message.includes('Grok 汇总思考/生成中')), 'heartbeat should fire during synthesis');
+  assert.ok(messages.some((message) => message.includes('API Model 汇总开始')));
+  assert.ok(messages.some((message) => message.includes('API Model 汇总完成')));
+  assert.ok(messages.some((message) => message.includes('API Model 汇总思考/生成中')), 'heartbeat should fire during synthesis');
 
   const countAtReturn = notifications.length;
   await sleep(90);
   assert.equal(notifications.length, countAtReturn, 'zero heartbeats may fire after research resolves');
 
-  const grokPrompt = mock.grokBodies[0].messages[1].content;
-  assert.ok(grokPrompt.includes('User question:'));
-  assert.equal(grokPrompt.includes('Raw evidence blocks'), false);
-  assert.ok(grokPrompt.length <= SMART_STRATEGIES.fast.synthesisMaxChars);
+  const apiModelPrompt = mock.apiModelBodies[0].messages[1].content;
+  assert.ok(apiModelPrompt.includes('User question:'));
+  assert.equal(apiModelPrompt.includes('Raw evidence blocks'), false);
+  assert.ok(apiModelPrompt.length <= SMART_STRATEGIES.fast.synthesisMaxChars);
 });
 
-test('executeSmartResearch preserves the precise Grok TTFB diagnostic instead of a generic settle timeout', async (t) => {
+test('executeSmartResearch preserves the precise API Model TTFB diagnostic instead of a generic settle timeout', async (t) => {
   const original = globalThis.fetch;
-  let grokSignal;
+  let apiModelSignal;
   const mock = researchFetchMock({
-    grok: (init) => {
-      grokSignal = init.signal;
+    apiModel: (init) => {
+      apiModelSignal = init.signal;
       return new Promise((resolve, reject) => {
         if (init.signal?.aborted) {
           reject(abortError());
@@ -963,7 +964,7 @@ test('executeSmartResearch preserves the precise Grok TTFB diagnostic instead of
   globalThis.fetch = mock.fetch;
   t.after(() => { globalThis.fetch = original; });
 
-  const config = { ...researchConfig(), grokIdleTimeoutMs: 40, grokTotalTimeoutMs: 3000 };
+  const config = { ...researchConfig(), apiModelIdleTimeoutMs: 40, apiModelTotalTimeoutMs: 3000 };
   const result = await executeSmartResearch({
     config,
     input: 'TypeScript narrowing type guard',
@@ -971,11 +972,11 @@ test('executeSmartResearch preserves the precise Grok TTFB diagnostic instead of
     strategy: 'fast',
     healthStore: createProviderHealthStore()
   });
-  const grokAttempt = result.attempts.find((attempt) => attempt.provider === 'grok');
-  assert.equal(grokAttempt?.status, 'down');
-  assert.equal(grokAttempt?.errorType, 'timeout');
-  assert.match(grokAttempt?.message, /timeout: ttfb/u, 'the +2s settle grace must keep the precise diagnostic');
-  assert.equal(grokSignal?.aborted, true);
+  const apiModelAttempt = result.attempts.find((attempt) => attempt.provider === 'apimodel');
+  assert.equal(apiModelAttempt?.status, 'down');
+  assert.equal(apiModelAttempt?.errorType, 'timeout');
+  assert.match(apiModelAttempt?.message, /timeout: ttfb/u, 'the +2s settle grace must keep the precise diagnostic');
+  assert.equal(apiModelSignal?.aborted, true);
   assert.equal(result.answer, '');
 });
 
@@ -988,7 +989,7 @@ test('executeSmartResearch still succeeds when progress sends hang and the repor
     sendTimeoutMs: 20
   });
   const mock = researchFetchMock({
-    grok: async () => jsonResponse({
+    apiModel: async () => jsonResponse({
       choices: [{ message: { role: 'assistant', content: 'answer despite broken progress' }, finish_reason: 'stop' }]
     })
   });
@@ -1019,21 +1020,21 @@ test('executeSmartResearch still succeeds when progress sends hang and the repor
   assert.equal(progress.disabled, true, 'a timed-out progress channel is disabled, not thrown');
 });
 
-test('executeSmartResearch forwards caller abort to the in-flight Grok fetch and marks it cancelled', async (t) => {
+test('executeSmartResearch forwards caller abort to the in-flight API Model fetch and marks it cancelled', async (t) => {
   const original = globalThis.fetch;
   const controller = new AbortController();
   const notifications = [];
   const progress = createProgressReporter({
     send: async (value, message) => {
       notifications.push({ value, message });
-      if (message.includes('Grok 汇总思考/生成中')) controller.abort();
+      if (message.includes('API Model 汇总思考/生成中')) controller.abort();
     },
     toolName: 'smart_research',
     sendTimeoutMs: 500,
     heartbeatIntervalMs: 15
   });
   const mock = researchFetchMock({
-    grok: (init) => new Promise((resolve, reject) => {
+    apiModel: (init) => new Promise((resolve, reject) => {
       if (init.signal?.aborted) {
         reject(abortError());
         return;
@@ -1057,13 +1058,13 @@ test('executeSmartResearch forwards caller abort to the in-flight Grok fetch and
     healthStore
   });
 
-  const grokAttempt = result.attempts.find((attempt) => attempt.provider === 'grok');
-  assert.equal(grokAttempt?.status, 'cancelled');
-  assert.equal(grokAttempt?.errorType, 'cancelled');
-  assert.equal(grokAttempt?.cancelled, true);
+  const apiModelAttempt = result.attempts.find((attempt) => attempt.provider === 'apimodel');
+  assert.equal(apiModelAttempt?.status, 'cancelled');
+  assert.equal(apiModelAttempt?.errorType, 'cancelled');
+  assert.equal(apiModelAttempt?.cancelled, true);
   assert.equal(result.answer, '');
-  assert.equal(mock.grokSignals[0]?.aborted, true, 'upstream Grok fetch signal must be aborted');
-  const cooldown = healthStore.getCooldown('grok', computeProviderFingerprint('grok', config));
-  assert.equal(cooldown.inCooldown, false, 'caller cancellation must not cool Grok down');
-  assert.ok(notifications.some((item) => item.message.includes('Grok 汇总思考/生成中')));
+  assert.equal(mock.apiModelSignals[0]?.aborted, true, 'upstream API Model fetch signal must be aborted');
+  const cooldown = healthStore.getCooldown('apimodel', computeProviderFingerprint('apimodel', config));
+  assert.equal(cooldown.inCooldown, false, 'caller cancellation must not cool API Model down');
+  assert.ok(notifications.some((item) => item.message.includes('API Model 汇总思考/生成中')));
 });

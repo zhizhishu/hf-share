@@ -83,7 +83,7 @@
             <div class="subnav-group active" data-subnav-group="channels">
               <button class="subnav-item active" type="button" data-subview="libresearch">LibreSearch</button>
               <button class="subnav-item" type="button" data-subview="search2api">Search-2api</button>
-              <button class="subnav-item" type="button" data-subview="grok">Grok</button>
+              <button class="subnav-item" type="button" data-subview="apimodel">API Model</button>
               <button class="subnav-item" type="button" data-subview="tavily">Tavily</button>
               <button class="subnav-item" type="button" data-subview="firecrawl">Firecrawl</button>
               <button class="subnav-item" type="button" data-subview="perplexity">Perplexity</button>
@@ -207,63 +207,89 @@
               </div>
             </section>
 
-            <section class="panel view-panel" data-group-panel="fusion" data-view-panel="grok" hidden>
+            <section class="panel view-panel" data-group-panel="fusion" data-view-panel="apimodel" hidden>
               <div class="panel-title">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM17 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM12 22a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM8.5 7l2.5 9M15.5 7 13 16M10 5h4" /></svg>
-                <h2>Grok 汇总大脑</h2>
+                <h2>API Model 联网与汇总大脑</h2>
               </div>
-              <p class="panel-note">负责把多个搜索源找回来的证据去重、核对并写成最终回答。支持任何兼容 OpenAI 的接口地址。</p>
+              <p class="panel-note">默认并行检索网页，再核对各渠道证据并汇总。原生联网需要网关支持 Responses 和 web_search。</p>
               <label class="field span-2">
                 <span>接口地址（需带 /v1）</span>
-                <input id="grokApiUrl" type="url" autocomplete="off" spellcheck="false" placeholder="填写兼容接口地址" />
+                <input id="apiModelUrl" type="url" autocomplete="off" spellcheck="false" placeholder="填写兼容接口地址" />
               </label>
-              <p class="inline-hint span-2 env-lock-banner" id="grokEnvLock" hidden></p>
+              <p class="inline-hint span-2 env-lock-banner" id="apiModelEnvLock" hidden></p>
+              <label class="field span-2">
+                <span>联网模式</span>
+                <select id="apiModelWebSearch">
+                  <option value="search" selected>并行独立联网搜索（默认）</option>
+                  <option value="synthesis">汇总时按需补搜</option>
+                  <option value="both">搜索与汇总阶段均可联网</option>
+                  <option value="off">仅汇总已有证据</option>
+                </select>
+                <small>独立搜索不受“是否汇总”影响。双阶段联网可能增加耗时和费用。</small>
+              </label>
               <label class="field span-2">
                 <span>模型优先级（英文逗号分隔）</span>
-                <input id="grokModel" type="text" autocomplete="off" spellcheck="false" placeholder="grok-4.7,grok-4.6" />
+                <input id="apiModel" type="text" autocomplete="off" spellcheck="false" placeholder="muse-ember-1.1,gpt-6-luna,gpt-5.6-luna" />
                 <small>排在最前面的是主力模型；如果主力超时或报错，会自动按顺序切换到后面的备用模型。</small>
               </label>
-              <div class="model-picker span-2" aria-label="Grok 模型备用顺序">
+              <div class="model-picker span-2" aria-label="API Model 模型备用顺序">
                 <div class="model-picker-head">
                   <span>当前调用顺序</span>
-                  <small id="grokModelHint">从上到下依次尝试，主力不可用时自动切备用。</small>
+                  <small id="apiModelHint">从上到下依次尝试，主力不可用时自动切备用。</small>
                 </div>
-                <ol class="grok-chain" id="grokChainList">
+                <ol class="apimodel-chain" id="apiModelChainList">
                   <li class="chain-empty">还没有选模型，点下方卡片就能加入顺序列表。</li>
                 </ol>
                 <div class="model-picker-subhead">
                   <span>候选模型</span>
                   <small>点击卡片即可加入或移出</small>
                 </div>
-                <div class="model-card-grid" id="grokModelList">
-                  <button class="model-card" type="button" data-model-id="grok-4.7">
-                    <strong>grok-4.7</strong>
+                <div class="model-card-grid" id="apiModelList">
+                  <button class="model-card" type="button" data-model-id="muse-ember-1.1">
+                    <strong>muse-ember-1.1</strong>
                     <small>点击加入</small>
                   </button>
-                  <button class="model-card" type="button" data-model-id="grok-4.6">
-                    <strong>grok-4.6</strong>
+                  <button class="model-card" type="button" data-model-id="gpt-6-luna">
+                    <strong>gpt-6-luna</strong>
+                    <small>点击加入</small>
+                  </button>
+                  <button class="model-card" type="button" data-model-id="gpt-5.6-luna">
+                    <strong>gpt-5.6-luna</strong>
                     <small>点击加入</small>
                   </button>
                 </div>
               </div>
+              <details class="admin-details span-2">
+                <summary>备用网关（可选）</summary>
+                <p class="inline-hint">仅在备用地址、模型和独立密钥均已配置时启用。备用密钥只能更换，无法查看。</p>
+                <label class="field">
+                  <span>备用接口地址</span>
+                  <input id="apiModelFallbackUrl" type="url" autocomplete="off" spellcheck="false" placeholder="不含密钥或查询参数的完整地址" />
+                </label>
+                <label class="field">
+                  <span>备用模型顺序</span>
+                  <input id="apiModelFallbackModel" type="text" autocomplete="off" spellcheck="false" placeholder="多个模型用英文逗号分隔" />
+                </label>
+              </details>
               <label class="check-row span-2">
-                <input id="syncGrokHfSecrets" type="checkbox" checked />
+                <input id="syncApiModelHfSecrets" type="checkbox" checked />
                 <span>尝试把支持的更改写回托管平台</span>
               </label>
-              <label class="field span-2" id="grokHfTokenField">
+              <label class="field span-2" id="apiModelHfTokenField">
                 <span>临时云端写回令牌</span>
-                <input id="grokHfToken" type="password" autocomplete="new-password" placeholder="仅在未预设云端写回令牌时临时粘贴" />
+                <input id="apiModelHfToken" type="password" autocomplete="new-password" placeholder="仅在未预设云端写回令牌时临时粘贴" />
                 <small>只用于本次同步，不留存不打日志。</small>
               </label>
-              <p class="hf-ready span-2" id="grokHfReady" hidden>已配置云端写回能力</p>
+              <p class="hf-ready span-2" id="apiModelHfReady" hidden>已配置云端写回能力</p>
               <div class="test-row span-2">
-                <span class="inline-hint" id="grokInlineHint">可先拉取网关可用模型，再发一次真实对话测试连通性</span>
+                <span class="inline-hint" id="apiModelInlineHint">可先拉取网关可用模型，再发一次真实对话测试连通性</span>
                 <div class="btn-group">
-                  <button class="soft-button" id="listGrokModels" type="button">
+                  <button class="soft-button" id="listApiModels" type="button">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
                     拉取模型列表
                   </button>
-                  <button class="primary-button" id="testGrok" type="button">
+                  <button class="primary-button" id="testApiModel" type="button">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M10.8 18a7.2 7.2 0 1 1 0-14.4 7.2 7.2 0 0 1 0 14.4Z" /></svg>
                     测试连通
                   </button>
@@ -276,14 +302,14 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h10M4 19h16" /></svg>
                 <h2>汇总提示词</h2>
               </div>
-              <p class="panel-note">用于约束 Grok 写最终结论时的风格和纪律：优先讲证据、区分单源与多源、附带真实出处。</p>
+              <p class="panel-note">用于约束 API Model 写最终结论时的风格和纪律：优先讲证据、区分单源与多源、附带真实出处。</p>
               <label class="field span-2">
                 <span>系统提示词正文</span>
-                <textarea id="grokSystemPrompt" spellcheck="false" rows="12"></textarea>
+                <textarea id="apiModelSystemPrompt" spellcheck="false" rows="12"></textarea>
               </label>
               <div class="test-row">
                 <span class="inline-hint">修改后点「保存汇总提示词」。</span>
-                <button class="soft-button" id="resetGrokPrompt" type="button">
+                <button class="soft-button" id="resetApiModelPrompt" type="button">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5" /></svg>
                   恢复默认提示词
                 </button>
@@ -466,7 +492,7 @@
                 <li><code>web_map</code>：查找站点结构和链接。</li>
                 <li><code>fusion_status</code>：查看渠道状态。</li>
                 <li><code>fusion_config</code>：查看融合配置。</li>
-                <li><code>fusion_switch_model</code>：切换 Grok 模型。</li>
+                <li><code>fusion_switch_model</code>：切换 API Model 的默认模型。</li>
               </ul>
               <div id="mcpCredential"></div>
             </section>
@@ -568,17 +594,18 @@
               </div>
             </section>
 
-            <section class="panel view-panel" data-group-panel="tests" data-view-panel="grok-test" hidden>
-              <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM17 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM12 22a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM8.5 7l2.5 9M15.5 7 13 16M10 5h4" /></svg><h2>Grok 实测</h2></div>
+            <section class="panel view-panel" data-group-panel="tests" data-view-panel="apimodel-test" hidden>
+              <div class="panel-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM17 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM12 22a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM8.5 7l2.5 9M15.5 7 13 16M10 5h4" /></svg><h2>API Model 实测</h2></div>
               <p class="panel-note">默认使用已保存的接口地址、模型顺序和提示词。</p>
-              <label class="check-row"><input id="testGrokOverride" type="checkbox" /><span>仅本次使用配置栏的模型顺序（不保存）</span></label>
+              <label class="check-row"><input id="testApiModelWebSearch" type="checkbox" /><span>仅本次测试开启原生联网</span></label>
+              <label class="check-row"><input id="testApiModelOverride" type="checkbox" /><span>仅本次使用配置栏的模型顺序（不保存）</span></label>
               <div class="test-row">
-                <input id="testGrokQuery" type="text" placeholder="输入测试问题" autocomplete="off" />
-                <button class="primary-button" id="testGrokFromPreview" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M4 8h16M6 16h12" /></svg>测试 Grok</button>
+                <input id="testApiModelQuery" type="text" placeholder="输入测试问题" autocomplete="off" />
+                <button class="primary-button" id="testApiModelFromPreview" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M4 8h16M6 16h12" /></svg>测试 API Model</button>
               </div>
               <div class="test-row">
                 <span class="inline-hint">拉取当前网关开放的全部模型，核对地址和密钥是否正确</span>
-                <button class="soft-button" id="listGrokModelsFromTests" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>查看模型</button>
+                <button class="soft-button" id="listApiModelsFromTests" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>查看模型</button>
               </div>
             </section>
 
@@ -730,7 +757,7 @@
               <p>当前显示 <strong id="logCount">-</strong> 条</p>
               <details class="admin-details"><summary>日志文件位置</summary><code id="logFilePath">-</code></details>
               <div class="log-toolbar">
-                <label class="field log-search-field"><span>关键词搜索</span><input id="logQuery" type="search" autocomplete="off" maxlength="120" placeholder="如 grok 401（空格分词）" /></label>
+                <label class="field log-search-field"><span>关键词搜索</span><input id="logQuery" type="search" autocomplete="off" maxlength="120" placeholder="如 apimodel 401（空格分词）" /></label>
                 <label class="field">
                   <span>日志级别</span>
                   <select id="logLevel">

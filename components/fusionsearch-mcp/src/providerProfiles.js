@@ -45,20 +45,20 @@ export const PROVIDER_PROFILES = Object.freeze([
     })
   }),
   Object.freeze({
-    id: 'grok',
-    name: 'Grok',
+    id: 'apimodel',
+    name: 'API Model',
     role: 'synthesis',
-    typeZh: 'AI 汇总大脑',
-    typeEn: 'AI Synthesis',
+    typeZh: 'AI 联网与汇总大脑',
+    typeEn: 'AI Search & Synthesis',
     billed: false,
-    goodForZh: '把多个渠道查回来的资料去重、交叉核对并整理成结构化中文结论',
-    notGoodForZh: '单独联网直搜（建议配合检索渠道一起用）',
-    goodForEn: 'Cross-checking and synthesizing multi-source evidence into a concise answer',
+    goodForZh: '通过 Responses web_search 原生联网检索，交叉核对多源证据并汇总成中文结论',
+    notGoodForZh: '代替专用抓取工具批量下载网页正文',
+    goodForEn: 'Native Responses web_search and cross-checked synthesis of multi-source evidence',
     notGoodForEn: 'Standalone raw web crawling',
     fields: Object.freeze({
-      urlKey: 'grokApiUrl',
-      modelKey: 'grokModel',
-      secretKeys: Object.freeze(['grokApiKey'])
+      urlKey: 'apiModelUrl',
+      modelKey: 'apiModel',
+      secretKeys: Object.freeze(['apiModelKey'])
     })
   }),
   Object.freeze({
@@ -154,6 +154,7 @@ const PROFILE_INDEX = new Map(PROVIDER_PROFILES.map((profile) => [profile.id, pr
 
 // 返回单个渠道画像；未知 id 返回 null（调用方自行决定降级展示）。
 export function getProviderProfile(id) {
+  if (id === 'grok' || id === 'apimodel_search') return PROFILE_INDEX.get('apimodel');
   return PROFILE_INDEX.get(String(id || '')) || null;
 }
 

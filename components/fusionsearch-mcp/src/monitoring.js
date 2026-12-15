@@ -4,13 +4,16 @@ import { getFusionPublicConfig, resolveFusionConfig, executeTavilySearchOnly, ex
 import { executeSerperSearch, getSerperPublicConfig } from './serperClient.js';
 import { executeExaSearch, getExaPublicConfig } from './exaClient.js';
 import { logEvent } from './logger.js';
-import { defaultProviderHealth, computeProviderFingerprint, describeProviderFailure, sanitizeErrorMessage } from './providerHealth.js';
+import {
+  defaultProviderHealth, computeProviderFingerprint, describeProviderFailure, sanitizeErrorMessage,
+  classifyProviderError, extractHttpStatus, PROVIDER_ERROR_TYPES
+} from './providerHealth.js';
 import { getProviderProfile } from './providerProfiles.js';
 
 const MONITORED_SERVICES = [
   { id: 'libresearch', name: 'LibreSearch', type: '自建元搜索' },
   { id: 'search2api', name: 'Search-2api', type: 'AI 对话检索' },
-  { id: 'grok', name: 'Grok', type: 'AI 汇总大脑' },
+  { id: 'apimodel', name: 'API Model', type: 'AI 联网与汇总大脑' },
   { id: 'tavily', name: 'Tavily', type: '搜索与网页抽取' },
   { id: 'firecrawl', name: 'Firecrawl', type: '网页抓取兜底' },
   { id: 'perplexity', name: 'Perplexity', type: 'AI 问答检索' },
@@ -47,10 +50,27 @@ function formatStaleAge(ts) {
   return `${Math.floor(hours / 24)} 天`;
 }
 
+function isCallResult(point) {
+  return (point.status === 'up' || point.status === 'down') &&
+    ((point.source === 'runtime' && !connectivityActions.has(point.action)) ||
+     (point.source === 'probe' && ['search', 'scrape'].includes(point.action)));
+}
+
+function isRecentCallFailure(point) {
+  return point?.status === 'down' && isCallResult(point) &&
+    Date.now() - Date.parse(point.checkedAt ?? point.ts) <= STALE_STATUS_MS;
+}
+
 function supersedesObservation(previous, next) {
-  const weaker = next.source === 'config-check' || (connectivityActions.has(next.action)
-    && (!connectivityActions.has(previous?.action) || (previous.action === 'pool' && next.action === 'health')));
-  return !(previous?.status === 'down' && next.status !== 'down' && weaker);
+  if (previous?.status !== 'down') return true;
+  // A failed handshake is also weak: letting it replace a failed call would allow
+  // the next handshake to "recover" the call. Replay uses this same rule.
+  if (isRecentCallFailure(previous)) return isCallResult(next);
+  return next.source !== 'config-check' && !(previous.action === 'pool' && next.action === 'health');
+}
+
+export function normalizeServiceId(id) {
+  return id === 'grok' || id === 'apimodel_search' ? 'apimodel' : id;
 }
 
 export function createMonitoringState() {
@@ -60,6 +80,7 @@ export function createMonitoringState() {
   let lastProbeAt = 0;
   return {
     record(serviceId, event = {}) {
+      serviceId = normalizeServiceId(serviceId);
       const service = MONITORED_SERVICES.find((item) => item.id === serviceId);
       if (!service || event.status === 'cancelled' || event.errorType === 'cancelled') return null;
       const normalized = normalizeMonitorEvent(serviceId, event);
@@ -69,19 +90,25 @@ export function createMonitoringState() {
       // Configuration checks describe the latest check but never evict real sample ticks.
       if (normalized.source !== 'config-check') {
         hist.push(historyPoint(normalized));
-        if (hist.length > HISTORY_LIMIT) hist.shift();
+        if (hist.length > HISTORY_LIMIT) {
+          // Keep an unresolved failure across export/restart even after a full ring of probes.
+          const pending = isRecentCallFailure(hist[0]) && !hist.slice(1).some(isCallResult);
+          hist.splice(pending ? 1 : 0, 1);
+        }
       }
-      if (!normalized.batchId) logEvent(normalized.status === 'down' ? 'warn' : 'info', 'monitoring', normalized.status === 'down' ? '渠道调用未通过' : normalized.status === 'up' ? '渠道调用通过' : '渠道状态已更新', {
+      const failed = normalized.status === 'down';
+      const message = failed ? `渠道调用未通过（${normalized.message}）` : normalized.status === 'up' ? '渠道调用通过' : '渠道状态已更新';
+      if (!normalized.batchId) logEvent(failed ? 'warn' : 'info', 'monitoring', message, {
         provider: serviceId, status: normalized.status, responseTimeMs: normalized.responseTimeMs, source: normalized.source, action: normalized.action,
-        checkedAt: normalized.checkedAt, reason: normalized.reason, ...computeUptime24h(hist)
+        checkedAt: normalized.checkedAt, reason: normalized.logReason, httpStatus: normalized.httpStatus, ...computeUptime24h(hist)
       });
       return normalized;
     },
     get(serviceId) {
-      return events.get(serviceId) || null;
+      return events.get(normalizeServiceId(serviceId)) || null;
     },
-    getLatestCheck(serviceId) { return lastChecks.get(serviceId) || null; },
-    getHistory(serviceId) { return histories.get(serviceId) ?? []; },
+    getLatestCheck(serviceId) { return lastChecks.get(normalizeServiceId(serviceId)) || null; },
+    getHistory(serviceId) { return histories.get(normalizeServiceId(serviceId)) ?? []; },
     exportHistory() {
       return Object.fromEntries([...histories].map(([id, points]) => {
         const latest = lastChecks.get(id);
@@ -92,25 +119,29 @@ export function createMonitoringState() {
     },
     importHistory(obj) {
       if (!obj || typeof obj !== 'object') return;
-      for (const [id, points] of Object.entries(obj)) {
-        if (histories.has(id) && Array.isArray(points)) {
-          const metadata = points.at(-1)?.checkOnly === true && points.at(-1)?.source === 'config-check' ? points.at(-1) : null;
-          const restored = points.slice(-HISTORY_LIMIT - 1).filter((p) => p && p !== metadata && Number.isFinite(Date.parse(p.ts))).slice(-HISTORY_LIMIT).map((p) => historyPoint({
-            ...p, checkedAt: new Date(p.ts).toISOString(),
-            // Earlier billed-channel probes all used 'probe'; without an action their kind is unverified.
-            source: p.source === 'probe' && (!actions.has(p.action) || p.action === 'configuration' || p.action === 'call') ? null : p.source
-          }));
-          histories.set(id, restored);
-          if (!lastChecks.has(id) && (metadata || restored.length)) {
-            const restoreEvent = (point) => ({ ...historyPoint({ ...point, checkedAt: point.ts }), checkedAt: point.ts,
-              message: Object.hasOwn(probeMessages, point.reason) ? probeMessages[point.reason] : '已恢复历史记录（仅保留安全状态）' });
-            const latest = metadata && Number.isFinite(Date.parse(metadata.ts)) ? restoreEvent(metadata) : restored.length ? restoreEvent(restored.at(-1)) : null;
-            if (latest) lastChecks.set(id, latest);
-            const measured = restored.reduce((previous, point) =>
-              (point.source === 'runtime' || point.source === 'probe') && supersedesObservation(previous, point) ? point : previous, null);
-            if (measured) events.set(id, restoreEvent(measured));
-            else if (latest?.source === 'config-check') events.set(id, latest);
-          }
+      // Prefer the canonical ring when a snapshot carries both representations.
+      const rings = new Map();
+      for (const [name, points] of Object.entries(obj)) {
+        const id = normalizeServiceId(name);
+        if (histories.has(id) && Array.isArray(points) && (name === id || !rings.has(id))) rings.set(id, points);
+      }
+      for (const [id, points] of rings) {
+        const metadata = points.at(-1)?.checkOnly === true && points.at(-1)?.source === 'config-check' ? points.at(-1) : null;
+        const restored = points.slice(-HISTORY_LIMIT - 1).filter((p) => p && p !== metadata && Number.isFinite(Date.parse(p.ts))).slice(-HISTORY_LIMIT).map((p) => historyPoint({
+          ...p, checkedAt: new Date(p.ts).toISOString(),
+          // Earlier billed-channel probes all used 'probe'; without an action their kind is unverified.
+          source: p.source === 'probe' && (!actions.has(p.action) || p.action === 'configuration' || p.action === 'call') ? null : p.source
+        }));
+        histories.set(id, restored);
+        if (!lastChecks.has(id) && (metadata || restored.length)) {
+          const restoreEvent = (point) => ({ ...historyPoint({ ...point, checkedAt: point.ts }), checkedAt: point.ts,
+            message: Object.hasOwn(probeMessages, point.reason) ? probeMessages[point.reason] : '已恢复历史记录（仅保留安全状态）' });
+          const latest = metadata && Number.isFinite(Date.parse(metadata.ts)) ? restoreEvent(metadata) : restored.length ? restoreEvent(restored.at(-1)) : null;
+          if (latest) lastChecks.set(id, latest);
+          const measured = restored.reduce((previous, point) =>
+            (point.source === 'runtime' || point.source === 'probe') && supersedesObservation(previous, point) ? point : previous, null);
+          if (measured) events.set(id, restoreEvent(measured));
+          else if (latest?.source === 'config-check') events.set(id, latest);
         }
       }
     },
@@ -123,17 +154,43 @@ export function createMonitoringState() {
   };
 }
 
+export const API_MODEL_ENV_NAMES = Object.freeze({
+  apiModelUrl: ['API_MODEL_URL', 'GROK_API_URL'],
+  apiModelKey: ['API_MODEL_KEY', 'GROK_API_KEY'],
+  apiModel: ['API_MODEL', 'APIMODEL', 'GROK_MODEL'],
+  apiModelWebSearch: ['API_MODEL_WEB_SEARCH'],
+  apiModelReasoningEffort: ['API_MODEL_REASONING_EFFORT', 'GROK_REASONING_EFFORT'],
+  apiModelTotalTimeoutMs: ['API_MODEL_SUMMARY_TIMEOUT_MS', 'GROK_SUMMARY_TIMEOUT_MS'],
+  apiModelIdleTimeoutMs: ['API_MODEL_IDLE_TIMEOUT_MS', 'GROK_IDLE_TIMEOUT_MS'],
+  apiModelTtfbTimeoutMs: ['API_MODEL_TTFB_TIMEOUT_MS', 'GROK_TTFB_TIMEOUT_MS'],
+  apiModelFallbackUrl: ['API_MODEL_FALLBACK_URL', 'GROK_FALLBACK_API_URL'],
+  apiModelFallbackKey: ['API_MODEL_FALLBACK_KEY', 'GROK_FALLBACK_API_KEY'],
+  apiModelFallbackModel: ['API_MODEL_FALLBACK_MODEL', 'GROK_FALLBACK_MODEL'],
+  apiModelSystemPrompt: ['API_MODEL_SYSTEM_PROMPT', 'GROK_SYSTEM_PROMPT']
+});
+
+function keyCenterFusion(config) {
+  const values = { ...config };
+  for (const [field, names] of Object.entries(API_MODEL_ENV_NAMES)) {
+    const name = names.find((key) => process.env[key]?.trim());
+    if (name) values[field] = process.env[name].trim();
+  }
+  // Keep secret fields for owner status, but apply public URL/model redaction to env values too.
+  const { apiModelUrl, apiModel } = getFusionPublicConfig(values);
+  return { ...resolveFusionConfig(values), apiModelUrl, apiModel };
+}
+
 export function buildKeyStatus(config = {}) {
-  const fusion = resolveFusionConfig(config);
+  const fusion = keyCenterFusion(config);
   return [
     endpointStatus('libresearchEndpoint', 'LibreSearch Endpoint', config.searchEndpoint, ['SEARCH_ENDPOINT']),
     secretStatus('search2apiBearer', 'Search-2api Bearer', config.searchShApiKey, ['SEARCH_SH_API_KEY', 'API_MASTER_KEY']),
     cookieStatus('search2apiCookie', 'Search-2api Cookie', process.env.SEARCH_SH_COOKIE || ''),
-    // Grok 端点/模型在 HF 上是 Variables，而 env 优先于 runtime.json —— 这两行必须能在
+    // API Model 端点/模型在 HF 上是 Variables，而 env 优先于 runtime.json —— 这两行必须能在
     // 密钥中心直接改并写回，否则 UI 改了重启就回滚（看起来"改不动"）。
-    endpointStatus('grokApiUrl', 'Grok API URL', fusion.grokApiUrl, ['GROK_API_URL']),
-    endpointStatus('grokModel', 'Grok 模型链', fusion.grokModel, ['GROK_MODEL']),
-    secretStatus('grokApiKey', 'Grok API Key', fusion.grokApiKey, ['GROK_API_KEY']),
+    endpointStatus('apiModelUrl', 'API Model API URL', fusion.apiModelUrl, API_MODEL_ENV_NAMES.apiModelUrl),
+    endpointStatus('apiModel', 'API Model 模型链', fusion.apiModel, API_MODEL_ENV_NAMES.apiModel),
+    secretStatus('apiModelKey', 'API Model API Key', fusion.apiModelKey, API_MODEL_ENV_NAMES.apiModelKey),
     secretStatus('tavilyApiKey', 'Tavily REST Key', fusion.tavilyApiKey, ['TAVILY_API_KEY']),
     secretStatus('tavilyMcpToken', 'Tavily MCP Token', fusion.tavilyMcpToken, ['TAVILY_MCP_TOKEN', 'TAVILY_HIKARI_TOKEN']),
     secretStatus('firecrawlApiKey', 'Firecrawl Key', fusion.firecrawlApiKey, ['FIRECRAWL_API_KEY']),
@@ -146,7 +203,10 @@ export function buildKeyStatus(config = {}) {
     // resin 代理出口(env-only,改后需重启生效)——masked 只显示平台名+出口数,不露 token
     proxyStatus('search2apiBaseUrl', 'Search-2api 反代 (resin)', process.env.SEARCH_SH_BASE_URL || ''),
     proxyStatus('searxngEngineProxy', 'SearXNG 挑IP引擎代理 (resin)', process.env.SEARXNG_ENGINE_PROXY_URL || ''),
-    proxyStatus('searxngProxy', 'SearXNG 全局代理 fallback (resin)', process.env.SEARXNG_PROXY_URL || '')
+    proxyStatus('searxngProxy', 'SearXNG 全局代理 fallback (resin)', process.env.SEARXNG_PROXY_URL || ''),
+    endpointStatus('apiModelFallbackUrl', 'API Model 备用 API URL', fusion.apiModelFallbackUrl, API_MODEL_ENV_NAMES.apiModelFallbackUrl),
+    endpointStatus('apiModelFallbackModel', 'API Model 备用模型链', fusion.apiModelFallbackModel, API_MODEL_ENV_NAMES.apiModelFallbackModel),
+    secretStatus('apiModelFallbackKey', 'API Model 备用 API Key', fusion.apiModelFallbackKey, API_MODEL_ENV_NAMES.apiModelFallbackKey)
   ];
 }
 
@@ -155,7 +215,7 @@ export function buildKeyStatus(config = {}) {
 // Used by the 👁 reveal in the admin key center so runtime-only values also show,
 // not just the ones injected from HF Secrets. Never logged; admin-locked endpoint only.
 export function buildKeyReveal(config = {}) {
-  const fusion = resolveFusionConfig(config);
+  const fusion = keyCenterFusion(config);
   const pick = (envNames, fallback) => {
     for (const name of envNames) {
       if (process.env[name]) return process.env[name];
@@ -166,9 +226,9 @@ export function buildKeyReveal(config = {}) {
     libresearchEndpoint: pick(['SEARCH_ENDPOINT'], config.searchEndpoint),
     search2apiBearer: pick(['SEARCH_SH_API_KEY', 'API_MASTER_KEY'], config.searchShApiKey),
     search2apiCookie: pick(['SEARCH_SH_COOKIE'], ''),
-    grokApiUrl: pick(['GROK_API_URL'], fusion.grokApiUrl),
-    grokModel: pick(['GROK_MODEL'], fusion.grokModel),
-    grokApiKey: pick(['GROK_API_KEY'], fusion.grokApiKey),
+    apiModelUrl: fusion.apiModelUrl,
+    apiModel: fusion.apiModel,
+    apiModelKey: fusion.apiModelKey,
     tavilyApiKey: pick(['TAVILY_API_KEY'], fusion.tavilyApiKey),
     tavilyMcpToken: pick(['TAVILY_MCP_TOKEN', 'TAVILY_HIKARI_TOKEN'], fusion.tavilyMcpToken),
     firecrawlApiKey: pick(['FIRECRAWL_API_KEY'], fusion.firecrawlApiKey),
@@ -180,7 +240,10 @@ export function buildKeyReveal(config = {}) {
     mcpAuthToken: pick(['MCP_AUTH_TOKEN'], config.mcpAuthToken),
     search2apiBaseUrl: pick(['SEARCH_SH_BASE_URL'], ''),
     searxngEngineProxy: pick(['SEARXNG_ENGINE_PROXY_URL'], ''),
-    searxngProxy: pick(['SEARXNG_PROXY_URL'], '')
+    searxngProxy: pick(['SEARXNG_PROXY_URL'], ''),
+    // The fallback credential is write-only; expose only the normalized non-secret fields.
+    apiModelFallbackUrl: fusion.apiModelFallbackUrl,
+    apiModelFallbackModel: fusion.apiModelFallbackModel
   };
 }
 
@@ -269,6 +332,7 @@ export function buildMonitoringSnapshot(config = {}, monitor = createMonitoringS
 }
 
 export async function runMonitoringProbe({ config, monitor, force = false, deep = false, providerId = null, batchId = randomUUID() }) {
+  providerId = normalizeServiceId(providerId);
   if (providerId !== null && !MONITOR_PROVIDER_IDS.includes(providerId)) throw new RangeError('Unknown monitoring provider');
   const state = monitor || createMonitoringState();
   const now = Date.now();
@@ -309,17 +373,32 @@ export async function runMonitoringProbe({ config, monitor, force = false, deep 
 }
 
 function normalizeMonitorEvent(serviceId, event) {
-  const status = event.status || (event.ok === true ? 'up' : event.ok === false ? 'down' : 'warning');
+  const status = normalizeStatus(event.status || (event.ok === true ? 'up' : event.ok === false ? 'down' : 'warning'));
   const source = sources.has(event.source) ? event.source : event.source === undefined || runtimeSources.has(event.source) ? 'runtime' : null;
   const action = actions.has(event.action) ? event.action : source === 'runtime' ? 'call' : null;
+  const reason = typeof event.reason === 'string' && Object.hasOwn(probeMessages, event.reason) ? event.reason : null;
+  const httpStatus = Number.isInteger(event.httpStatus) && event.httpStatus >= 100 && event.httpStatus <= 599
+    ? event.httpStatus : extractHttpStatus(event.error) ?? extractHttpStatus(null, event.message);
+  let errorType = PROVIDER_ERROR_TYPES.has(event.errorType) || (typeof event.errorType === 'string' && Object.hasOwn(probeMessages, event.errorType))
+    ? event.errorType : null;
+  let message;
+  if (status === 'down') {
+    // Message-only callers may also supply upstream bodies. Render only a known
+    // probe label or a classification/status, never the original failure text.
+    const error = event.error ?? Object.assign(new Error(event.message), { status: httpStatus });
+    errorType ??= PROVIDER_ERROR_TYPES.has(event.reason) ? event.reason : classifyProviderError(error).errorType;
+    message = source === 'probe' && reason
+      ? `${probeMessages[reason]}${httpStatus ? `（HTTP ${httpStatus}）` : ''}`
+      : describeProviderFailure({ status: httpStatus, code: error?.code }, errorType);
+  } else {
+    message = event.error != null ? describeProviderFailure(event.error) : sanitizeErrorMessage(event.message) || (event.ok ? '最近调用成功' : '最近调用失败');
+  }
   return {
-    serviceId, status: normalizeStatus(status), source, action,
-    message: event.error != null ? describeProviderFailure(event.error) : sanitizeErrorMessage(event.message) || (event.ok ? '最近调用成功' : '最近调用失败'),
+    serviceId, status, source, action, message, httpStatus, reason, errorType,
+    logReason: reason ?? (event.fallbackUsed === true || event.reason === 'fallback_used' ? 'fallback_used' : errorType),
     responseTimeMs: Number.isFinite(event.responseTimeMs) ? Math.max(0, Math.round(event.responseTimeMs)) : null,
     checkedAt: Number.isFinite(Date.parse(event.checkedAt)) ? new Date(event.checkedAt).toISOString() : new Date().toISOString(),
-    batchId: event.batchId,
-    reason: Object.hasOwn(probeMessages, event.reason) ? event.reason : null,
-    errorType: typeof event.errorType === 'string' && event.errorType ? event.errorType.slice(0, 80) : null
+    batchId: event.batchId
   };
 }
 
@@ -362,7 +441,7 @@ function computeUptime24h(history) {
 function isServiceConfigured(id, config, fusion) {
   if (id === 'libresearch') return Boolean(config.searchEndpoint);
   if (id === 'search2api') return Boolean(getSearch2ApiBaseUrl(config.searchShChatEndpoint));
-  if (id === 'grok') return Boolean(fusion.grokApiUrl && fusion.hasGrokApiKey);
+  if (id === 'apimodel') return Boolean(fusion.apiModelUrl && fusion.hasApiModelKey);
   if (id === 'tavily') return Boolean(fusion.tavilyEnabled && fusion.hasTavilyCredentials);
   if (id === 'firecrawl') return Boolean(fusion.hasFirecrawlApiKey);
   if (id === 'perplexity') return Boolean(config.perplexityApiUrl);
@@ -386,7 +465,7 @@ async function measureProvider(config, id, deep) {
   if (!deep && (['firecrawl', 'serper', 'exa'].includes(id) || (id === 'tavily' && !mcp))) {
     return probeResult('warning', 'config-check', 'configuration', 'configuration_only');
   }
-  let action = ({ search2api: 'models', grok: 'models', perplexity: 'pool', firecrawl: 'scrape' })[id] || (id === 'tavily' && mcp ? 'initialize' : 'search');
+  let action = ({ search2api: 'models', apimodel: 'models', perplexity: 'pool', firecrawl: 'scrape' })[id] || (id === 'tavily' && mcp ? 'initialize' : 'search');
   try {
     let reason = 'passed';
     if (id === 'libresearch') {
@@ -399,9 +478,9 @@ async function measureProvider(config, id, deep) {
       if (!Array.isArray(data?.data)) throw badResponse();
       if (!data.data.some((item) => typeof item?.id === 'string' && item.id)) throw badResponse('empty_response');
       reason = 'models_only';
-    } else if (id === 'grok') {
+    } else if (id === 'apimodel') {
       const resolved = resolveFusionConfig(config);
-      const data = await readProbeJson(`${resolved.grokApiUrl.replace(/\/+$/u, '')}/models`, { headers: authHeaders(resolved.grokApiKey) });
+      const data = await readProbeJson(`${resolved.apiModelUrl.replace(/\/+$/u, '')}/models`, { headers: authHeaders(resolved.apiModelKey) });
       if (!Array.isArray(data?.data)) throw badResponse();
       if (!data.data.some((item) => typeof item?.id === 'string' && item.id)) throw badResponse('empty_response');
       reason = 'models_only';
@@ -521,13 +600,13 @@ function endpointStatus(id, label, value, envNames) {
 }
 
 function secretStatus(id, label, configValue, envNames) {
-  const envValue = envNames.map((name) => process.env[name]).find(Boolean);
+  const envValue = envNames.map((name) => process.env[name]).find((value) => value?.trim());
   const value = envValue || configValue || '';
   return {
     id,
     label,
     configured: Boolean(value),
-    masked: value ? maskSecret(value) : '',
+    masked: value ? (id === 'apiModelFallbackKey' ? '****' : maskSecret(value)) : '',
     source: envValue ? envNames.find((name) => process.env[name] === envValue) : configValue ? 'runtime' : 'missing'
   };
 }
@@ -568,7 +647,7 @@ function proxyStatus(id, label, value) {
 }
 
 function resolveSource(envNames, configValue) {
-  const envName = envNames.find((name) => process.env[name]);
+  const envName = envNames.find((name) => process.env[name]?.trim());
   if (envName) return envName;
   return configValue ? 'runtime' : 'missing';
 }

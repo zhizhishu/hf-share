@@ -1,5 +1,5 @@
 // Query-relevant evidence excerpting, reciprocal-rank fusion (RRF) and budgeted prompt
-// sections for Grok synthesis.
+// sections for API Model synthesis.
 //
 // MIT-adapted from:
 //   - konbakuyomu/smartsearch (src/smart_search/evidence.py): query term extraction,
@@ -48,7 +48,7 @@ export function extractQueryTerms(query) {
   if (!normalized) return terms;
 
   for (const token of normalized.match(ASCII_TOKEN_RE) || []) {
-    // The token class allows '.'/'%'/'-' for node.js / grok-4.7 / 100%; trim only trailing
+    // The token class allows '.'/'%'/'-' for node.js / muse-ember-1.1 / 100%; trim only trailing
     // separators so a sentence-ending period does not turn a query term into a non-match.
     const cleaned = token.replace(/[.\-_%]+$/u, '');
     const parts = cleaned.split('-').filter(Boolean);

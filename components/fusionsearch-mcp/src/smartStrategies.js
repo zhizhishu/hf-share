@@ -7,6 +7,7 @@ export const SMART_STRATEGIES = {
     deep: false,
     summarize: true,
     synthesisMaxChars: 16_000,
+    apiModelTimeoutMs: 180_000,
     grokTimeoutMs: 180_000,
     searchOverrides: {}
   },
@@ -18,6 +19,7 @@ export const SMART_STRATEGIES = {
     deep: true,
     summarize: true,
     synthesisMaxChars: 24_000,
+    apiModelTimeoutMs: 180_000,
     grokTimeoutMs: 180_000,
     searchOverrides: {}
   },
@@ -29,6 +31,7 @@ export const SMART_STRATEGIES = {
     deep: false,
     summarize: true,
     synthesisMaxChars: 16_000,
+    apiModelTimeoutMs: 180_000,
     grokTimeoutMs: 180_000,
     searchOverrides: {}
   },
@@ -40,6 +43,7 @@ export const SMART_STRATEGIES = {
     deep: false,
     summarize: true,
     synthesisMaxChars: 16_000,
+    apiModelTimeoutMs: 180_000,
     grokTimeoutMs: 180_000,
     searchOverrides: {
       categories: 'news',
@@ -54,6 +58,7 @@ export const SMART_STRATEGIES = {
     deep: true,
     summarize: true,
     synthesisMaxChars: 22_000,
+    apiModelTimeoutMs: 180_000,
     grokTimeoutMs: 180_000,
     searchOverrides: {
       categories: 'it'

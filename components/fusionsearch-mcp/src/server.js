@@ -1,4 +1,5 @@
 import { createApp } from './app.js';
+import { DEFAULT_API_MODEL, normalizeApiModelConfig, normalizeApiModelWebSearch } from './fusionClients.js';
 import { configureLogger, logEvent } from './logger.js';
 import { getRuntimeConfigPath, loadRuntimeConfig, saveRuntimeConfig } from './runtimeConfig.js';
 import {
@@ -33,7 +34,9 @@ if (supabaseEnabled()) {
   }
 }
 
-const runtimeConfig = await loadRuntimeConfig(runtimeConfigPath);
+const runtimeConfig = normalizeApiModelConfig(await loadRuntimeConfig(runtimeConfigPath));
+// Blank Compose substitutions must not shadow a legacy name or a saved runtime value.
+const firstText = (...values) => values.find((value) => typeof value === 'string' && value.trim())?.trim();
 const initialAdminToken = process.env.ADMIN_TOKEN ?? runtimeConfig.adminToken ?? '';
 const initialMcpAuthToken = process.env.MCP_AUTH_TOKEN ?? runtimeConfig.mcpAuthToken ?? '';
 const envFlag = (name, fallback = false) => {
@@ -63,13 +66,24 @@ const { app, monitoring } = createApp({
   serverVersion: process.env.SERVER_VERSION ?? runtimeConfig.serverVersion,
   searchShChatEndpoint: process.env.SEARCH_SH_CHAT_ENDPOINT ?? runtimeConfig.searchShChatEndpoint,
   searchShApiKey: process.env.SEARCH_SH_API_KEY ?? runtimeConfig.searchShApiKey,
-  grokApiUrl: process.env.GROK_API_URL ?? runtimeConfig.grokApiUrl,
-  grokApiKey: process.env.GROK_API_KEY ?? runtimeConfig.grokApiKey,
-  grokModel: process.env.GROK_MODEL ?? runtimeConfig.grokModel,
-  grokReasoningEffort: process.env.GROK_REASONING_EFFORT ?? runtimeConfig.grokReasoningEffort,
-  grokTotalTimeoutMs: parseOptionalPositiveInt(process.env.GROK_SUMMARY_TIMEOUT_MS) ?? runtimeConfig.grokTotalTimeoutMs,
-  grokIdleTimeoutMs: parseOptionalPositiveInt(process.env.GROK_IDLE_TIMEOUT_MS) ?? runtimeConfig.grokIdleTimeoutMs,
-  grokSystemPrompt: process.env.GROK_SYSTEM_PROMPT ?? runtimeConfig.grokSystemPrompt,
+  apiModelUrl: firstText(process.env.API_MODEL_URL, process.env.GROK_API_URL, runtimeConfig.apiModelUrl),
+  apiModelKey: firstText(process.env.API_MODEL_KEY, process.env.GROK_API_KEY, runtimeConfig.apiModelKey),
+  apiModel: firstText(process.env.API_MODEL, process.env.APIMODEL, process.env.GROK_MODEL, runtimeConfig.apiModel) ?? DEFAULT_API_MODEL,
+  apiModelWebSearch: normalizeApiModelWebSearch(firstText(process.env.API_MODEL_WEB_SEARCH, runtimeConfig.apiModelWebSearch)),
+  apiModelReasoningEffort: firstText(process.env.API_MODEL_REASONING_EFFORT, process.env.GROK_REASONING_EFFORT, runtimeConfig.apiModelReasoningEffort),
+  apiModelTotalTimeoutMs: parseOptionalPositiveInt(process.env.API_MODEL_SUMMARY_TIMEOUT_MS)
+    ?? parseOptionalPositiveInt(process.env.GROK_SUMMARY_TIMEOUT_MS)
+    ?? parseOptionalPositiveInt(runtimeConfig.apiModelTotalTimeoutMs),
+  apiModelIdleTimeoutMs: parseOptionalPositiveInt(process.env.API_MODEL_IDLE_TIMEOUT_MS)
+    ?? parseOptionalPositiveInt(process.env.GROK_IDLE_TIMEOUT_MS)
+    ?? parseOptionalPositiveInt(runtimeConfig.apiModelIdleTimeoutMs),
+  apiModelTtfbTimeoutMs: parseOptionalPositiveInt(process.env.API_MODEL_TTFB_TIMEOUT_MS)
+    ?? parseOptionalPositiveInt(process.env.GROK_TTFB_TIMEOUT_MS)
+    ?? parseOptionalPositiveInt(runtimeConfig.apiModelTtfbTimeoutMs),
+  apiModelFallbackUrl: firstText(process.env.API_MODEL_FALLBACK_URL, process.env.GROK_FALLBACK_API_URL, runtimeConfig.apiModelFallbackUrl),
+  apiModelFallbackKey: firstText(process.env.API_MODEL_FALLBACK_KEY, process.env.GROK_FALLBACK_API_KEY, runtimeConfig.apiModelFallbackKey),
+  apiModelFallbackModel: firstText(process.env.API_MODEL_FALLBACK_MODEL, process.env.GROK_FALLBACK_MODEL, runtimeConfig.apiModelFallbackModel),
+  apiModelSystemPrompt: firstText(process.env.API_MODEL_SYSTEM_PROMPT, process.env.GROK_SYSTEM_PROMPT, runtimeConfig.apiModelSystemPrompt),
   perplexityApiUrl: process.env.PERPLEXITY_API_URL ?? runtimeConfig.perplexityApiUrl,
   perplexityApiKey: process.env.PERPLEXITY_API_KEY ?? runtimeConfig.perplexityApiKey,
   perplexityModel: process.env.PERPLEXITY_MODEL ?? runtimeConfig.perplexityModel ?? 'perplexity-search',

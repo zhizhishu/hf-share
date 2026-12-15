@@ -1,7 +1,9 @@
 import { buildSummaryLines, executeSearch, resolveQuery } from './searchClient.js';
 import {
   executeFirecrawlFetch,
-  executeGrokWebSearch,
+  executeApiModelWebSearch,
+  executeApiModelChat,
+  DEFAULT_API_MODEL_WEB_SEARCH_PROMPT,
   executeTavilyExtractOnly,
   executeTavilySearchOnly,
   getFusionPublicConfig
@@ -21,20 +23,26 @@ import {
   classifyProviderError,
   computeProviderFingerprint,
   defaultProviderHealth,
-  describeProviderFailure
+  describeProviderFailure,
+  normalizeProviderId
 } from './providerHealth.js';
 
 const DEFAULT_TIMEOUT_MS = 45_000;
-// Grok 合成预算：idle 只看“多久没新字节”，summary/deep 是整次汇总的总时长上限。
+// API Model 合成预算：idle 只看“多久没新字节”，summary/deep 是整次汇总的总时长上限。
 // 给 settleProviderCall 的外层计时器额外 +2s（见 executeSmartResearch），保证
-// executeGrokWebSearch 抛出的精确诊断码（TTFB / stream_idle / total）不会被
-// “grok 请求超时”覆盖。
+// executeApiModelWebSearch 抛出的精确诊断码（TTFB / stream_idle / total）不会被
+// “API Model 请求超时”覆盖。
 const DEFAULT_RESEARCH_TIMEOUT_MS = 60_000;
-export const GROK_IDLE_TIMEOUT_MS = 30_000;
-export const GROK_SUMMARY_TIMEOUT_MS = 180_000;
-export const GROK_DEEP_SUMMARY_TIMEOUT_MS = 180_000;
-const GROK_SETTLE_GRACE_MS = 2_000;
-const MAX_CONTENT_FOR_GROK = 12_000;
+export const API_MODEL_IDLE_TIMEOUT_MS = 30_000;
+export const API_MODEL_SUMMARY_TIMEOUT_MS = 180_000;
+export const API_MODEL_DEEP_SUMMARY_TIMEOUT_MS = 180_000;
+export {
+  API_MODEL_IDLE_TIMEOUT_MS as GROK_IDLE_TIMEOUT_MS,
+  API_MODEL_SUMMARY_TIMEOUT_MS as GROK_SUMMARY_TIMEOUT_MS,
+  API_MODEL_DEEP_SUMMARY_TIMEOUT_MS as GROK_DEEP_SUMMARY_TIMEOUT_MS
+};
+const API_MODEL_SETTLE_GRACE_MS = 2_000;
+const MAX_CONTENT_FOR_API_MODEL = 12_000;
 export const FAST_CUTOFF_MS = 12_000;
 export const AI_CUTOFF_MS = 28_000;
 const FAST_INDEX_PROVIDER_IDS = Object.freeze(['libresearch', 'serper', 'exa', 'tavily']);
@@ -72,7 +80,8 @@ export function assessModelAnswerQuality(text) {
 export function shouldAutoSummarize({ query = '', pipeline = null, attempts = [] } = {}) {
   const successfulProviders = new Set(
     (Array.isArray(attempts) ? attempts : [])
-      .filter((attempt) => attempt?.status === 'up' && attempt?.provider && attempt.provider !== 'grok')
+      .filter((attempt) => attempt?.status === 'up' && attempt?.provider && !['apimodel', 'grok'].includes(attempt.provider) &&
+        !(attempt.provider === 'apimodel_search' && attempt.webSearchUsed === false))
       .map((attempt) => attempt.provider)
   );
   const itemCount = Array.isArray(pipeline?.items) ? pipeline.items.length : 0;
@@ -84,12 +93,57 @@ export function isLikelyUrl(value = '') {
   return Boolean(normalizeUrl(value));
 }
 
+function readHealth(healthStore, id, config) {
+  id = normalizeProviderId(id);
+  try {
+    const fingerprint = computeProviderFingerprint(id, config);
+    const state = healthStore?.getCooldown?.(id, fingerprint);
+    return { fingerprint, state, generation: healthStore?.getGeneration?.(id) };
+  } catch {
+    return {};
+  }
+}
+
+function updateHealth(healthStore, id, config, { fingerprint, generation }, error) {
+  id = normalizeProviderId(id);
+  try {
+    if (!fingerprint || fingerprint !== computeProviderFingerprint(id, config)) return;
+    if (error) healthStore?.recordFailure?.(id, fingerprint, error, [], { generation });
+    else if (generation === healthStore?.getGeneration?.(id)) healthStore?.recordSuccess?.(id, fingerprint);
+  } catch {
+    // Provider health is advisory; it must never break a search.
+  }
+}
+
+function cooldownAttempt(provider, state) {
+  const seconds = Math.max(1, Math.ceil((state.remainingMs || 0) / 1000));
+  return {
+    provider, status: 'paused', skippedReason: 'cooldown',
+    message: `冷却中（剩余 ${seconds}s）`, responseTimeMs: 0, errorType: state.errorType || null
+  };
+}
+
+function recordSuccess(attempts, monitor, source, provider, message, responseTimeMs, result) {
+  const fallback = normalizeProviderId(provider) === 'apimodel' && result?.fallback;
+  if (provider === 'apimodel_search' && !result.webSearchUsed) message = 'API Model 仅返回离线建议，未执行联网检索';
+  if (fallback?.used) message += `（已降级至 ${result.model}）`;
+  attempts.push({
+    provider, status: 'up', message, responseTimeMs,
+    ...(fallback ? { model: result.model, fallback, protocol: result.protocol, webSearchUsed: result.webSearchUsed } : {})
+  });
+  recordMonitor(monitor, provider, {
+    ok: true, message, responseTimeMs, source,
+    ...(fallback ? { fallbackUsed: fallback.used } : {})
+  });
+}
+
 export async function executeSmartFetch({
   config,
   url,
   question = '',
   summarize = false,
   timeoutMs,
+  healthStore = defaultProviderHealth,
   signal,
   progress = noopProgressReporter,
   monitor
@@ -100,64 +154,54 @@ export async function executeSmartFetch({
   }
   const hasExplicitTimeout = timeoutMs !== undefined && timeoutMs !== null && Number(timeoutMs) > 0;
   const fetchTimeoutMs = hasExplicitTimeout ? Number(timeoutMs) : DEFAULT_TIMEOUT_MS;
-  // Grok 预算独立于抓取超时：默认 90s 总时长 / 30s idle，可被 config 覆盖。
-  const grokTotalBudget = hasExplicitTimeout
-    ? Number(timeoutMs)
-    : (Number(config?.grokTotalTimeoutMs) > 0 ? Number(config.grokTotalTimeoutMs) : GROK_SUMMARY_TIMEOUT_MS);
-  const grokIdleBudget = Math.min(
-    Number(config?.grokIdleTimeoutMs) > 0 ? Number(config.grokIdleTimeoutMs) : GROK_IDLE_TIMEOUT_MS,
-    grokTotalBudget
-  );
+  // API Model 预算独立于抓取超时：默认 180s 总时长 / 60s 首字节 / 30s idle，可被 config 覆盖。
+  const fusion = getFusionPublicConfig(config);
+  const webSearch = ['synthesis', 'both'].includes(fusion.apiModelWebSearch);
+  const apiModelTotalBudget = hasExplicitTimeout ? Number(timeoutMs) : fusion.apiModelTotalTimeoutMs;
 
   const attempts = [];
   let content = '';
   let provider = '';
 
   const tryProvider = async (providerId, label, fn) => {
+    const health = providerId === 'html_fetch' ? null : readHealth(healthStore, providerId, config);
+    if (providerId === 'tavily' && health?.state?.inCooldown) {
+      attempts.push(cooldownAttempt(providerId, health.state));
+      return;
+    }
     const startedAt = Date.now();
     try {
+      signal?.throwIfAborted();
       const result = await fn();
+      signal?.throwIfAborted();
       const text = typeof result === 'string' ? result : result.content;
-      if (!text?.trim()) {
-        throw new Error(`${label} 返回空内容`);
-      }
+      if (!text?.trim()) throw new Error(`${label} 返回空内容`);
       content = text.trim();
       provider = result.provider || providerId;
-      attempts.push({
-        provider: providerId,
-        status: 'up',
-        message: `${label} 抓取成功`,
-        responseTimeMs: Date.now() - startedAt
-      });
-      recordMonitor(monitor, providerId, {
-        ok: true,
-        message: `${label} 抓取成功`,
-        responseTimeMs: Date.now() - startedAt,
-        source: 'smart_fetch'
-      });
-      return true;
+      recordSuccess(attempts, monitor, 'smart_fetch', providerId, `${label} 抓取成功`, Date.now() - startedAt);
+      if (health) updateHealth(healthStore, providerId, config, health);
     } catch (error) {
-      const status = isNotConfiguredError(error) ? 'paused' : 'down';
-      const message = describeProviderFailure(error);
-      attempts.push({ provider: providerId, status, message, responseTimeMs: Date.now() - startedAt });
+      const errorType = signal?.aborted ? 'cancelled' : classifyProviderError(error).errorType;
+      const cancelled = errorType === 'cancelled';
+      const status = cancelled ? 'cancelled' : errorType === 'config_error' || isNotConfiguredError(error) ? 'paused' : 'down';
+      const message = cancelled ? '调用方已取消（caller aborted）' : describeProviderFailure(error, errorType);
+      const responseTimeMs = Date.now() - startedAt;
+      attempts.push({ provider: providerId, status, message, responseTimeMs, errorType });
+      if (cancelled) return;
+      if (health && status === 'down') updateHealth(healthStore, providerId, config, health, error);
       recordMonitor(monitor, providerId, {
-        status,
-        message,
-        responseTimeMs: Date.now() - startedAt,
-        source: 'smart_fetch'
+        status, message, responseTimeMs, error, errorType, source: 'smart_fetch'
       });
-      return false;
     }
   };
 
-  if (!content) {
-    await tryProvider('tavily', 'Tavily Extract', () => executeTavilyExtractOnly({ config, url: targetUrl, timeoutMs: fetchTimeoutMs }));
+  const fetchArgs = { config, url: targetUrl, timeoutMs: fetchTimeoutMs, signal };
+  await tryProvider('tavily', 'Tavily Extract', () => executeTavilyExtractOnly(fetchArgs));
+  if (!content && attempts.at(-1)?.status !== 'cancelled') {
+    await tryProvider('firecrawl', 'Firecrawl Scrape', () => executeFirecrawlFetch(fetchArgs));
   }
-  if (!content) {
-    await tryProvider('firecrawl', 'Firecrawl Scrape', () => executeFirecrawlFetch({ config, url: targetUrl, timeoutMs: fetchTimeoutMs }));
-  }
-  if (!content) {
-    await tryProvider('html_fetch', 'HTML Fetch', () => fetchHtmlText(targetUrl, fetchTimeoutMs));
+  if (!content && attempts.at(-1)?.status !== 'cancelled') {
+    await tryProvider('html_fetch', 'HTML Fetch', () => fetchHtmlText(targetUrl, fetchTimeoutMs, signal));
   }
 
   if (!content) {
@@ -181,34 +225,32 @@ export async function executeSmartFetch({
   });
   const mode = normalizeSummarizeMode(summarize);
   const doSummary = Boolean(question.trim()) || (mode.mode === 'auto' ? content.length > 1500 : mode.enabled);
-  if (doSummary) {
+  const health = doSummary && readHealth(healthStore, 'apimodel', config);
+  if (health?.state?.inCooldown) {
+    attempts.push(cooldownAttempt('apimodel', health.state));
+  } else if (doSummary) {
     const startedAt = Date.now();
     try {
-      const result = await executeGrokWebSearch({
-        config,
-        query: buildFetchSynthesisPrompt({ url: targetUrl, question, content, attempts, maxContentChars: MAX_CONTENT_FOR_GROK }),
+      const result = await executeApiModelChat({
+        config, webSearch,
+        query: buildFetchSynthesisPrompt({ url: targetUrl, question, content, attempts, webSearch, maxContentChars: MAX_CONTENT_FOR_API_MODEL }),
         extraSources: 0,
-        timeoutMs: grokTotalBudget,
-        idleTimeoutMs: grokIdleBudget,
+        timeoutMs: apiModelTotalBudget,
         signal,
         progress
       });
       answer = result.content;
-      recordMonitor(monitor, 'grok', {
-        ok: true,
-        message: 'Grok 已基于抓取内容完成总结',
-        responseTimeMs: Date.now() - startedAt,
-        source: 'smart_fetch'
-      });
+      updateHealth(healthStore, 'apimodel', config, health);
+      recordSuccess(attempts, monitor, 'smart_fetch', 'apimodel', 'API Model 已基于抓取内容完成总结', Date.now() - startedAt, result);
     } catch (error) {
-      const status = isNotConfiguredError(error) ? 'paused' : 'down';
-      const message = describeProviderFailure(error);
-      attempts.push({ provider: 'grok', status, message, responseTimeMs: Date.now() - startedAt });
-      recordMonitor(monitor, 'grok', {
-        status,
-        message,
-        responseTimeMs: Date.now() - startedAt,
-        source: 'smart_fetch'
+      const { errorType } = classifyProviderError(error);
+      const status = errorType === 'cancelled' ? 'cancelled' : isNotConfiguredError(error) ? 'paused' : 'down';
+      const message = describeProviderFailure(error, errorType);
+      const responseTimeMs = Date.now() - startedAt;
+      attempts.push({ provider: 'apimodel', status, message, responseTimeMs, errorType });
+      if (status === 'down') updateHealth(healthStore, 'apimodel', config, health, error);
+      if (status !== 'cancelled') recordMonitor(monitor, 'apimodel', {
+        status, message, responseTimeMs, error, errorType, source: 'smart_fetch'
       });
     }
   }
@@ -247,7 +289,7 @@ export async function executeSmartResearch({
   if (!normalizedInput) {
     throw new Error('smart_research 需要关键词、问题或 URL');
   }
-  // 显式 timeoutMs 才能收窄搜索/Grok 预算；未传时用独立默认值，不再让 Grok 继承
+  // 显式 timeoutMs 才能收窄搜索/API Model 预算；未传时用独立默认值，不再让 API Model 继承
   // 一个短到不足以完成长思考的总预算。
   const hasExplicitTimeout = timeoutMs !== undefined && timeoutMs !== null && Number(timeoutMs) > 0;
   const searchTimeoutMs = hasExplicitTimeout ? Number(timeoutMs) : DEFAULT_RESEARCH_TIMEOUT_MS;
@@ -270,6 +312,7 @@ export async function executeSmartResearch({
       url,
       question,
       summarize: requestedSummarize,
+      healthStore,
       timeoutMs: hasExplicitTimeout ? Number(timeoutMs) : undefined,
       signal,
       progress,
@@ -287,45 +330,11 @@ export async function executeSmartResearch({
     ? Number(cutoffMs)
     : FAST_CUTOFF_MS;
 
-  const fingerprintFor = (providerId) => {
-    try {
-      return computeProviderFingerprint(providerId, config);
-    } catch {
-      return '';
-    }
-  };
-  const readCooldown = (providerId) => {
-    const fingerprint = fingerprintFor(providerId);
-    try {
-      return {
-        fingerprint,
-        state: healthStore?.getCooldown?.(providerId, fingerprint) || { inCooldown: false }
-      };
-    } catch {
-      return { fingerprint, state: { inCooldown: false } };
-    }
-  };
-
-  const finalizeOutcome = (providerId, label, outcome, fingerprint, generation, grace) => {
+  const finalizeOutcome = (providerId, label, outcome, health, grace) => {
     const responseTimeMs = outcome.durationMs;
     if (outcome.ok) {
-      attempts.push({
-        provider: providerId,
-        status: 'up',
-        message: `${label} 成功`,
-        responseTimeMs
-      });
-      recordMonitor(monitor, providerId, {
-        ok: true,
-        message: `${label} 成功`,
-        responseTimeMs,
-        source: 'smart_research'
-      });
-      try {
-        if (generation === healthStore?.getGeneration?.(providerId) && fingerprint === fingerprintFor(providerId)) healthStore?.recordSuccess?.(providerId, fingerprint);
-      } catch {
-        // Provider health is advisory; it must never break a search.
-      }
+      recordSuccess(attempts, monitor, 'smart_research', providerId, `${label} 成功`, responseTimeMs, outcome.value);
+      updateHealth(healthStore, providerId, config, health);
       return { ok: true, value: outcome.value };
     }
 
@@ -353,13 +362,10 @@ export async function executeSmartResearch({
         message,
         responseTimeMs,
         errorType,
+        error: outcome.error,
         source: 'smart_research'
       });
-      try {
-        if (fingerprint === fingerprintFor(providerId)) healthStore?.recordFailure?.(providerId, fingerprint, outcome.error, [], { generation });
-      } catch {
-        // Provider health is advisory; it must never break a search.
-      }
+      updateHealth(healthStore, providerId, config, health, outcome.error);
     }
     return {
       ok: false, error: message, errorType, cancelled,
@@ -368,25 +374,18 @@ export async function executeSmartResearch({
   };
 
   const startProvider = ({ id, label, fast = false, timeoutMs: providerTimeoutMs, factory }) => {
-    const { fingerprint, state } = readCooldown(id);
+    const health = readHealth(healthStore, id, config);
+    const { state } = health;
     if (state?.inCooldown && id !== halfOpenProvider) {
-      const remainingSeconds = Math.max(1, Math.ceil((state.remainingMs || 0) / 1000));
-      const message = `冷却中（剩余 ${remainingSeconds}s）`;
-      attempts.push({
-        provider: id,
-        status: 'paused',
-        skippedReason: 'cooldown',
-        message,
-        responseTimeMs: 0,
-        errorType: state.errorType || null
-      });
+      const attempt = cooldownAttempt(id, state);
+      attempts.push(attempt);
       return {
         id,
         fast,
         task: null,
         promise: Promise.resolve({
           ok: false,
-          error: message,
+          error: attempt.message,
           errorType: state.errorType || null,
           skipped: true,
           skippedReason: 'cooldown'
@@ -394,7 +393,6 @@ export async function executeSmartResearch({
       };
     }
 
-    const generation = healthStore?.getGeneration?.(id);
     const task = settleProviderCall(({ signal: providerSignal }) => factory({ signal: providerSignal }), {
       timeoutMs: providerTimeoutMs,
       providerId: id,
@@ -404,7 +402,7 @@ export async function executeSmartResearch({
       id,
       fast,
       task,
-      promise: task.promise.then((outcome) => finalizeOutcome(id, label, outcome, fingerprint, generation, fast ? effectiveCutoffMs : aiCutoffMs))
+      promise: task.promise.then((outcome) => finalizeOutcome(id, label, outcome, health, fast ? effectiveCutoffMs : aiCutoffMs))
     };
   };
 
@@ -483,9 +481,25 @@ export async function executeSmartResearch({
     }
   ];
 
-  const preflight = new Map(providerDefinitions.map((definition) => [definition.id, readCooldown(definition.id)]));
-  const fastDefinitions = providerDefinitions.filter((definition) => definition.fast);
   const fusion = getFusionPublicConfig(config);
+  const apiModelConfigured = Boolean(fusion.apiModelUrl && fusion.hasApiModelKey);
+  const synthesisWebSearch = apiModelConfigured && ['synthesis', 'both'].includes(fusion.apiModelWebSearch);
+  if (apiModelConfigured && ['search', 'both'].includes(fusion.apiModelWebSearch)) {
+    const budget = Math.min(searchTimeoutMs, 60_000);
+    providerDefinitions.push({
+      id: 'apimodel_search',
+      label: 'API Model 联网搜索',
+      fast: false,
+      timeoutMs: budget + API_MODEL_SETTLE_GRACE_MS,
+      factory: async ({ signal }) => applyModelAnswerQuality('API Model 联网搜索', await executeApiModelWebSearch({
+        config, query, signal, progress, timeoutMs: budget,
+        webSearch: true, reasoningEffort: 'low', systemPrompt: DEFAULT_API_MODEL_WEB_SEARCH_PROMPT
+      }))
+    });
+  }
+
+  const preflight = new Map(providerDefinitions.map((definition) => [definition.id, readHealth(healthStore, definition.id, config)]));
+  const fastDefinitions = providerDefinitions.filter((definition) => definition.fast);
   const indexConfigured = {
     libresearch: Boolean(config.searchEndpoint),
     tavily: fusion.tavilyEnabled && fusion.hasTavilyCredentials,
@@ -521,7 +535,7 @@ export async function executeSmartResearch({
     if (pages || !effectiveDeep) return;
     const selected = [...new Map(candidates.filter(s => /^https?:\/\//i.test(s.url)).map(s => [s.url, s])).values()].slice(0, 2);
     if (selected.length) pages = Promise.all(selected.map(async source => {
-      try { return {source, fetchedResult: await executeSmartFetch({config, url:source.url, summarize:false, timeoutMs:Math.min(searchTimeoutMs, 25_000), signal, monitor})}; }
+      try { return {source, fetchedResult: await executeSmartFetch({config, url:source.url, summarize:false, timeoutMs:Math.min(searchTimeoutMs, 25_000), healthStore, signal, monitor})}; }
       catch { return {source, fetchedResult:{ok:false,error:'正文抓取失败'}}; }
     }));
   };
@@ -587,7 +601,7 @@ export async function executeSmartResearch({
     sourceGroups.push(getLibreResultItems(libre.value.payload, effectiveLimit).map((item) => ({ ...item, provider: 'libresearch' })));
   } else {
     // 失败信息只进 attempts(provider 状态)和展示层，不进 evidenceBlocks ——
-    // 否则错误文案会被 normalize 成"带长 content 的证据"参与打分排序并灌进 Grok 合成提示词。
+    // 否则错误文案会被 normalize 成"带长 content 的证据"参与打分排序并灌进 API Model 合成提示词。
     const content = `## LibreSearch\n失败: ${libre.error}`;
     evidence.push(content);
   }
@@ -664,10 +678,22 @@ export async function executeSmartResearch({
     evidence.push(content);
   }
 
-  let sources = mergeSources(...sourceGroups).slice(0, Math.max(effectiveLimit, 1) * 2);
+  const modelSearch = results.apimodel_search;
+  if (modelSearch?.ok) {
+    const { content, model, quality, sources, webSearchUsed } = modelSearch.value;
+    const title = webSearchUsed ? 'API Model 联网搜索' : 'API Model 离线建议（未联网，不作佐证）';
+    evidence.push(`## ${title}\n模型: ${model}\n\n${content}`);
+    evidenceBlocks.push({ provider: 'apimodel_search', title, content, quality, webSearchUsed });
+    // Protocol fallback is advisory only: never promote Chat-generated links to search hits.
+    if (webSearchUsed) sourceGroups.push(sources.map((item) => ({ ...item, provider: 'apimodel_search' })));
+  } else if (modelSearch && !modelSearch.hideUnconfiguredEvidence) {
+    evidence.push(`## API Model 联网搜索\n失败: ${modelSearch.error}`);
+  }
+
   const fetched = [];
   if (effectiveDeep) {
-    startPages(sources);
+    // Do not automatically request arbitrary links proposed by a model.
+    startPages(mergeSources(...sourceGroups).filter((item) => item.provider !== 'apimodel_search'));
     for (const {source, fetchedResult} of await (pages || [])) {
       fetched.push({
         title: source.title,
@@ -685,12 +711,12 @@ export async function executeSmartResearch({
     }
   }
 
-  const anyEvidence = attempts.some((item) => item.status === 'up');
-  // Preserve per-provider provenance until the evidence pipeline merges duplicate URLs.
-  const evidenceSources = () => sourceGroups.flat().filter(item => sources.some(s => s.url === item.url));
+  const anyEvidence = attempts.some((item) => item.status === 'up' &&
+    !(item.provider === 'apimodel_search' && !item.webSearchUsed));
+  // Rank all sources before applying the limit; early providers must not crowd out later URLs.
   let pipeline = buildEvidencePipeline({
     query,
-    sources: evidenceSources(),
+    sources: sourceGroups.flat(),
     evidenceBlocks,
     fetched,
     attempts,
@@ -760,10 +786,9 @@ export async function executeSmartResearch({
         evidenceBlocks.push({ provider: 'libresearch', title: `LibreSearch gap-fill (${altCategories})`, content });
         sourceGroups.push(acceptedGapItems);
         // 补搜结果与首轮信源合并 —— 与 tavily/search2api 命中的同 URL 会因此获得 ≥2 独立源佐证。
-        sources = mergeSources(...sourceGroups).slice(0, Math.max(effectiveLimit, 1) * 2);
         pipeline = buildEvidencePipeline({
           query,
-          sources: evidenceSources(),
+          sources: sourceGroups.flat(),
           evidenceBlocks,
           fetched,
           attempts,
@@ -786,48 +811,49 @@ export async function executeSmartResearch({
   await progress.tick(`证据管线已构建（${pipeline.items.length} 条证据）`);
 
   if (summarizeMode.mode === 'auto') {
-    effectiveSummarize = anyEvidence && shouldAutoSummarize({ query, pipeline, attempts });
+    effectiveSummarize = anyEvidence ? shouldAutoSummarize({ query, pipeline, attempts }) : synthesisWebSearch;
     if (!effectiveSummarize) {
       summarySkippedReason = explainAutoSummarizeSkip({ query, pipeline, attempts, anyEvidence });
     }
   }
 
-  // Grok 预算：显式 timeoutMs 为硬预算；否则配置 → 档位 → deep/fast 默认。
+  // API Model 预算：显式 timeoutMs 为硬预算；否则配置 → 档位 → deep/fast 默认。
   // maxPromptChars 同理取档位预算，避免把全量证据块塔进 prompt。
-  const grokTotalBudget = hasExplicitTimeout
-    ? Number(timeoutMs)
-    : (Number(config?.grokTotalTimeoutMs) > 0
-      ? Number(config.grokTotalTimeoutMs)
-      : (resolvedStrategy?.grokTimeoutMs ?? (effectiveDeep ? GROK_DEEP_SUMMARY_TIMEOUT_MS : GROK_SUMMARY_TIMEOUT_MS)));
-  const grokIdleBudget = Math.min(
-    Number(config?.grokIdleTimeoutMs) > 0 ? Number(config.grokIdleTimeoutMs) : GROK_IDLE_TIMEOUT_MS,
-    grokTotalBudget
-  );
+  const strategyBudget = resolvedStrategy?.apiModelTimeoutMs ?? resolvedStrategy?.grokTimeoutMs ??
+    (effectiveDeep ? API_MODEL_DEEP_SUMMARY_TIMEOUT_MS : API_MODEL_SUMMARY_TIMEOUT_MS);
+  const apiModelTotalBudget = hasExplicitTimeout ? Number(timeoutMs)
+    : Number(config?.apiModelTotalTimeoutMs || config?.grokTotalTimeoutMs) > 0 ? fusion.apiModelTotalTimeoutMs : strategyBudget;
   const maxPromptChars = resolvedStrategy?.synthesisMaxChars ?? (effectiveDeep ? 24_000 : 16_000);
 
   let answer = '';
-  if (effectiveSummarize && anyEvidence) {
-    await progress.tick('Grok 汇总开始');
-    // +2s 缓冲：先让 executeGrokWebSearch 自己的两段式计时器抛出精确诊断码，
-    // 而不是被 settleProviderCall 的“grok 请求超时”提前覆盖。
-    const grokResult = await run('grok', 'Grok 汇总', ({ signal: grokSignal }) => executeGrokWebSearch({
-      config,
-      query: buildResearchSynthesisPrompt(pipeline, { maxPromptChars }),
-      extraSources: 0,
-      timeoutMs: grokTotalBudget,
-      idleTimeoutMs: grokIdleBudget,
-      signal: grokSignal,
-      progress
-    }), grokTotalBudget + GROK_SETTLE_GRACE_MS);
-    if (grokResult.ok) {
-      answer = grokResult.value.content;
-      sourceGroups.push(grokResult.value.sources);
+  if (effectiveSummarize && (anyEvidence || synthesisWebSearch)) {
+    await progress.tick('API Model 汇总开始');
+    // +2s 缓冲：先让 executeApiModelWebSearch 自己的两段式计时器抛出精确诊断码，
+    // 而不是被 settleProviderCall 的“API Model 请求超时”提前覆盖。
+    const apiModelResult = await run('apimodel', 'API Model 汇总', async ({ signal }) => {
+      const result = await executeApiModelChat({
+        config, signal, progress, timeoutMs: apiModelTotalBudget, webSearch: synthesisWebSearch,
+        query: buildResearchSynthesisPrompt(pipeline, { maxPromptChars, webSearch: synthesisWebSearch })
+      });
+      if (!anyEvidence && !result.webSearchUsed) {
+        const error = new Error('API Model 未能联网且本轮没有可供汇总的证据');
+        error.code = 'QUALITY_REJECTED';
+        throw error;
+      }
+      return result;
+    }, apiModelTotalBudget + API_MODEL_SETTLE_GRACE_MS);
+    if (apiModelResult.ok) {
+      answer = apiModelResult.value.content;
+      if (apiModelResult.value.webSearchUsed) {
+        sourceGroups.push(apiModelResult.value.sources.map((item) => ({ ...item, provider: 'apimodel' })));
+      }
     }
-    await progress.tick(grokResult.ok ? 'Grok 汇总完成' : 'Grok 汇总失败，返回已取得证据');
+    await progress.tick(apiModelResult.ok ? 'API Model 汇总完成' : 'API Model 汇总失败，返回已取得证据');
   }
 
+  const rankByUrl = new Map(pipeline.items.map((item, i) => [item.url, i]));
   return {
-    ok: anyEvidence,
+    ok: anyEvidence || Boolean(answer),
     mode: 'keyword',
     strategy: resolvedStrategy?.id ?? 'fast',
     summarize: effectiveSummarize,
@@ -840,7 +866,9 @@ export async function executeSmartResearch({
     gapFill,
     answer,
     evidence,
-    sources: mergeSources(...sourceGroups, pipeline.items).slice(0, 20),
+    sources: mergeSources(...sourceGroups, pipeline.items)
+      .sort((a, b) => (rankByUrl.get(a.url) ?? Infinity) - (rankByUrl.get(b.url) ?? Infinity))
+      .slice(0, 20),
     fetched
   };
 }
@@ -895,10 +923,10 @@ export function formatSmartResearchResult(result) {
   } else if (result.summarize === false) {
     lines.push('', '## 汇总答案', '汇总已按请求关闭 (summarization: disabled)，以下为已取得证据。');
   } else if (result.mode === 'keyword') {
-    const grokAttempt = (result.attempts || []).find((attempt) => attempt.provider === 'grok');
-    const reason = grokAttempt
-      ? `Grok 汇总失败（${grokAttempt.message || '未知错误'}）`
-      : 'Grok 未返回汇总';
+    const apiModelAttempt = (result.attempts || []).find((attempt) => attempt.provider === 'apimodel');
+    const reason = apiModelAttempt
+      ? `API Model 汇总失败（${apiModelAttempt.message || '未知错误'}）`
+      : 'API Model 未返回汇总';
     lines.push('', '## 汇总答案', `${reason}，以下为已取得证据。`);
   }
   // 汇总关闭/失败时，AI 渠道的独到答案不应随 raw dump 一起消失：单独给一段精简摘要。
@@ -907,10 +935,11 @@ export function formatSmartResearchResult(result) {
     for (const answer of result.pipeline.advisoryAnswers) {
       const content = String(answer?.content || '').trim();
       if (!content) continue;
-      advisoryLines.push(`### ${answer.provider || 'AI'}`, content, '');
+      const label = answer.provider === 'apimodel_search' ? answer.title || 'API Model 联网搜索' : answer.provider || 'AI';
+      advisoryLines.push(`### ${label}`, content, '');
     }
     if (advisoryLines.length) {
-      lines.push('', '## AI 问答摘要（Perplexity / Search-2api）', ...advisoryLines.slice(0, -1));
+      lines.push('', '## AI 问答摘要（Perplexity / Search-2api / API Model 联网搜索）', ...advisoryLines.slice(0, -1));
     }
   }
   if (result.pipeline) {
@@ -1047,12 +1076,12 @@ export function extractAnswerUrls(text) {
   return [...items.values()];
 }
 
-async function fetchHtmlText(url, timeoutMs) {
+async function fetchHtmlText(url, timeoutMs, signal) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       headers: {
         Accept: 'text/html,application/xhtml+xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
         'User-Agent': 'fusionsearch-mcp/1.0'
@@ -1113,7 +1142,7 @@ function buildUrlSummaryPrompt({ url, question, content }) {
     question ? `User question: ${question}` : 'Task: Summarize the page and extract key facts.',
     '',
     'Use only this fetched content unless clearly stating that more evidence is needed.',
-    content.slice(0, MAX_CONTENT_FOR_GROK)
+    content.slice(0, MAX_CONTENT_FOR_API_MODEL)
   ].join('\n');
 }
 
@@ -1152,7 +1181,8 @@ function explainAutoSummarizeSkip({ query, pipeline, attempts, anyEvidence }) {
   if (!anyEvidence) return '没有可用证据';
   const successfulProviders = new Set(
     attempts
-      .filter((attempt) => attempt?.status === 'up' && attempt?.provider && attempt.provider !== 'grok')
+      .filter((attempt) => attempt?.status === 'up' && attempt?.provider && !['apimodel', 'grok'].includes(attempt.provider) &&
+        !(attempt.provider === 'apimodel_search' && attempt.webSearchUsed === false))
       .map((attempt) => attempt.provider)
   );
   if (successfulProviders.size < 2) return '成功证据源少于 2 个';
@@ -1379,7 +1409,7 @@ function isNotConfiguredError(error) {
   if (/\bHTTP\s+\d{3}\b/u.test(message)) return false;
   // 其余含「未配置」的一律视为没配。文案有两种写法，都要认：
   //   前缀式：未配置 EXA_API_KEY，跳过 Exa
-  //   尾巴式：Grok API URL 未配置 / Tavily REST Key 或 MCP Token 未配置
+  //   尾巴式：API Model URL 未配置 / Tavily REST Key 或 MCP Token 未配置
   if (/未配置/u.test(message)) return true;
   return /not configured|已关闭|disabled|missing key|missing token/iu.test(message);
 }
@@ -1388,5 +1418,5 @@ function recordMonitor(monitor, providerId, event) {
   if (!monitor?.record) return;
   const serviceId = providerId === 'html_fetch' || providerId === 'html-fetch' ? null : providerId;
   if (!serviceId) return;
-  monitor.record(serviceId, event);
+  monitor.record(normalizeProviderId(serviceId), providerId === 'apimodel_search' ? { ...event, action: 'search' } : event);
 }

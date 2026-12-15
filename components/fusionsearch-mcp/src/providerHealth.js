@@ -31,7 +31,7 @@ const DEFAULT_TAVILY_API_URL = 'https://api.tavily.com';
 const DEFAULT_FIRECRAWL_API_URL = 'https://api.firecrawl.dev/v2';
 const DEFAULT_SERPER_API_URL = 'https://google.serper.dev';
 const DEFAULT_EXA_API_URL = 'https://api.exa.ai';
-const DEFAULT_GROK_MODEL = 'grok-4.7,grok-4.6';
+const DEFAULT_API_MODEL = 'muse-ember-1.1,gpt-6-luna,gpt-5.6-luna';
 const DEFAULT_SEARCH2API_MODEL = 'search-sh-ai';
 const DEFAULT_PERPLEXITY_MODEL = 'perplexity-search';
 
@@ -70,7 +70,7 @@ export function classifyProviderError(error, extraSecrets = []) {
   const rawMessage = error instanceof Error ? error.message : String(error ?? '');
   const message = sanitizeErrorMessage(rawMessage || error?.name || 'provider error', extraSecrets);
   const code = String(error?.code || '').trim();
-  const upperCode = code.toUpperCase();
+  const upperCode = code.toUpperCase().replace(/^GROK_/u, 'API_MODEL_');
   const name = String(error?.name || '').trim();
   const status = extractHttpStatus(error, rawMessage);
   const text = String(rawMessage || '');
@@ -79,15 +79,15 @@ export function classifyProviderError(error, extraSecrets = []) {
     return { errorType: 'cancelled', message, retryAfterMs: null };
   }
 
-  // Structured Grok degradation codes. They carry their own errorType so a stalled or
-  // truncated synthesis never looks like a generic runtime failure (and never over-cools Grok).
-  if (upperCode === 'GROK_TTFB_TIMEOUT' || upperCode === 'GROK_STREAM_IDLE_TIMEOUT' || upperCode === 'GROK_TOTAL_TIMEOUT') {
+  // Structured API Model degradation codes. They carry their own errorType so a stalled or
+  // truncated synthesis never looks like a generic runtime failure (and never over-cools API Model).
+  if (upperCode === 'API_MODEL_TTFB_TIMEOUT' || upperCode === 'API_MODEL_STREAM_IDLE_TIMEOUT' || upperCode === 'API_MODEL_TOTAL_TIMEOUT') {
     return { errorType: 'timeout', message, retryAfterMs: null };
   }
-  if (upperCode === 'GROK_REASONING_ONLY' || upperCode === 'GROK_TRUNCATED') {
+  if (upperCode === 'API_MODEL_REASONING_ONLY' || upperCode === 'API_MODEL_TRUNCATED') {
     return { errorType: 'quality_error', message, retryAfterMs: null };
   }
-  if (upperCode === 'GROK_EMPTY_RESPONSE') {
+  if (upperCode === 'API_MODEL_EMPTY_RESPONSE' || upperCode === 'API_MODEL_FAILED') {
     return { errorType: 'provider_error', message, retryAfterMs: null };
   }
 
@@ -151,27 +151,32 @@ export function classifyProviderError(error, extraSecrets = []) {
 }
 
 // Upstream exception messages can contain arbitrary response bodies. Only publish classification and status.
-// Grok degradation codes get a fixed, audited description; everything else keeps the generic
+// API Model degradation codes get a fixed, audited description; everything else keeps the generic
 // `${errorType}` form so raw upstream bodies can never leak through this path.
 const SAFE_FAILURE_MESSAGES = Object.freeze({
-  GROK_TTFB_TIMEOUT: '渠道调用失败（timeout: ttfb，首字无响应）',
-  GROK_STREAM_IDLE_TIMEOUT: '渠道调用失败（timeout: stream_idle，流式停顿）',
-  GROK_TOTAL_TIMEOUT: '渠道调用失败（timeout: total_cap，超过总时长上限）',
-  GROK_REASONING_ONLY: '渠道调用失败（quality_error: reasoning_only，仅思考无正文）',
-  GROK_TRUNCATED: '渠道调用失败（quality_error: truncated，长度截断）',
-  GROK_EMPTY_RESPONSE: '渠道调用失败（provider_error: empty_response，返回空内容）'
+  API_MODEL_TTFB_TIMEOUT: '渠道调用失败（timeout: ttfb，首字无响应）',
+  API_MODEL_STREAM_IDLE_TIMEOUT: '渠道调用失败（timeout: stream_idle，流式停顿）',
+  API_MODEL_TOTAL_TIMEOUT: '渠道调用失败（timeout: total_cap，超过总时长上限）',
+  API_MODEL_REASONING_ONLY: '渠道调用失败（quality_error: reasoning_only，仅思考无正文）',
+  API_MODEL_TRUNCATED: '渠道调用失败（quality_error: truncated，长度截断）',
+  API_MODEL_EMPTY_RESPONSE: '渠道调用失败（provider_error: empty_response，返回空内容）'
 });
 
 export function describeProviderFailure(error, errorType = classifyProviderError(error).errorType) {
-  const code = String(error?.code || '').toUpperCase();
+  const code = String(error?.code || '').toUpperCase().replace(/^GROK_/u, 'API_MODEL_');
   if (Object.hasOwn(SAFE_FAILURE_MESSAGES, code)) return SAFE_FAILURE_MESSAGES[code];
   const status = extractHttpStatus(error, error instanceof Error ? error.message : String(error ?? ''));
   const detail = status >= 100 && status <= 599 ? `${errorType}, HTTP ${status}` : errorType;
   return `渠道调用失败（${detail}）`;
 }
 
+export function normalizeProviderId(providerId) {
+  const id = String(providerId || '').trim();
+  return id === 'grok' || id === 'apimodel_search' ? 'apimodel' : id;
+}
+
 export function computeProviderFingerprint(providerId, config = {}) {
-  const id = String(providerId || '').trim() || 'unknown';
+  const id = normalizeProviderId(providerId) || 'unknown';
   const cfg = config && typeof config === 'object' ? config : {};
   const parts = fingerprintPartsForProvider(id, cfg);
   const hash = createHash('sha256');
@@ -197,7 +202,7 @@ export function createProviderHealthStore(options = {}) {
   const records = new Map();
   const versions = new Map();
   let seq = 0, resetVersion = 0;
-  const getGeneration = id => versions.get(String(id)) ?? resetVersion;
+  const getGeneration = id => versions.get(normalizeProviderId(id)) ?? resetVersion;
 
   function now() {
     const value = Number(settings.clock());
@@ -218,12 +223,12 @@ export function createProviderHealthStore(options = {}) {
 
   function recordSuccess(providerId, fingerprint) {
     void fingerprint;
-    versions.set(String(providerId), ++seq);
-    records.delete(String(providerId || ''));
+    versions.set(normalizeProviderId(providerId), ++seq);
+    records.delete(normalizeProviderId(providerId));
   }
 
   function recordFailure(providerId, fingerprint, error, extraSecrets = [], { generation } = {}) {
-    const id = String(providerId || '');
+    const id = normalizeProviderId(providerId);
     const fp = String(fingerprint ?? '');
     const classification = classifyProviderError(error, extraSecrets);
     const message = describeProviderFailure(error, classification.errorType);
@@ -304,7 +309,7 @@ export function createProviderHealthStore(options = {}) {
   }
 
   function getCooldown(providerId, fingerprint = '') {
-    const id = String(providerId || '');
+    const id = normalizeProviderId(providerId);
     const fp = String(fingerprint ?? '');
     const record = records.get(id);
     if (!record) return emptyCooldown();
@@ -340,13 +345,13 @@ export function createProviderHealthStore(options = {}) {
       records.clear();
       return count;
     }
-    versions.set(String(providerId), ++seq);
-    return records.delete(String(providerId));
+    versions.set(normalizeProviderId(providerId), ++seq);
+    return records.delete(normalizeProviderId(providerId));
   }
 
   function pickHalfOpenFallback(providerIds, config = {}) {
     const ids = Array.from(new Set((Array.isArray(providerIds) ? providerIds : [])
-      .map((id) => String(id || '').trim())
+      .map(normalizeProviderId)
       .filter(Boolean)));
     if (!ids.length) return null;
 
@@ -413,11 +418,12 @@ function emptyRecord(fingerprint) {
   };
 }
 
-function extractHttpStatus(error, message) {
+export function extractHttpStatus(error, message = error?.message ?? error) {
   const direct = Number(error?.status ?? error?.statusCode ?? error?.response?.status);
   if (Number.isInteger(direct) && direct >= 100 && direct <= 599) return direct;
   const match = String(message || '').match(/(?:HTTP\s+|响应\s+|responded with\s+)(\d{3})\b/iu);
-  return match ? Number.parseInt(match[1], 10) : null;
+  const status = Number(match?.[1]);
+  return status >= 100 && status <= 599 ? status : null;
 }
 
 function isTimeoutError(error, name, message) {
@@ -484,18 +490,24 @@ function fingerprintPartsForProvider(id, config) {
         first('searchShModel') || DEFAULT_SEARCH2API_MODEL,
         first('searchShApiKey', 'search2apiApiKey', 'searchShCookie')
       ];
-    case 'grok': {
-      // Missing/unknown effort resolves to the 'high' default, so an unset config and an
-      // explicit 'high' share a fingerprint (no pointless cooldown invalidation), while a
-      // real effort change does invalidate the old cooldown.
-      const rawEffort = String(first('grokReasoningEffort') || '').trim().toLowerCase();
-      const effort = ['low', 'medium', 'high', 'xhigh', 'off'].includes(rawEffort) ? rawEffort : 'high';
+    case 'apimodel': {
+      // Explicit defaults and their implicit equivalents share one cooldown.
+      const setting = (name, legacy) => String(value(name) ?? '').trim() || String(value(legacy) ?? '').trim();
+      const effort = setting('apiModelReasoningEffort', 'grokReasoningEffort').toLowerCase();
+      const mode = String(value('apiModelWebSearch') ?? '').trim().toLowerCase();
+      const fallback = [
+        setting('apiModelFallbackUrl', 'grokFallbackApiUrl'),
+        setting('apiModelFallbackModel', 'grokFallbackModel'),
+        setting('apiModelFallbackKey', 'grokFallbackApiKey')
+      ];
       return [
         id,
-        first('grokApiUrl'),
-        first('grokModel') || DEFAULT_GROK_MODEL,
-        effort,
-        first('grokApiKey')
+        setting('apiModelUrl', 'grokApiUrl'),
+        setting('apiModel', 'grokModel') || DEFAULT_API_MODEL,
+        ['low', 'medium', 'high', 'xhigh', 'off'].includes(effort) ? effort : 'high',
+        setting('apiModelKey', 'grokApiKey'),
+        ['synthesis', 'both', 'off'].includes(mode) ? mode : 'search',
+        ...(fallback.some(Boolean) ? fallback : [])
       ];
     }
     case 'tavily': {

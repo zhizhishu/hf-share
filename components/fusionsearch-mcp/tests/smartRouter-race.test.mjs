@@ -177,6 +177,11 @@ test('shouldAutoSummarize requires two providers, five items, and a question/com
     { provider: 'serper', status: 'up' }
   ];
   const fiveItems = { items: [{}, {}, {}, {}, {}] };
+  for (const provider of ['apimodel', 'apimodel_search']) {
+    assert.equal(shouldAutoSummarize({
+      query: 'TypeScript 是什么？', pipeline: fiveItems, attempts: [attempts[0], { provider, status: 'up' }]
+    }), provider === 'apimodel_search');
+  }
   assert.equal(shouldAutoSummarize({ query: 'TypeScript 是什么？', pipeline: fiveItems, attempts }), true);
   assert.equal(shouldAutoSummarize({ query: 'Tesla', pipeline: fiveItems, attempts }), false);
   assert.equal(
@@ -245,8 +250,9 @@ test('executeSmartResearch races fast sources, applies cooldown skips, and cance
     serperApiKey: 'fake-serper-key',
     exaApiUrl: 'https://exa.test',
     exaApiKey: 'fake-exa-key',
-    grokApiUrl: 'https://grok.test',
-    grokApiKey: 'fake-grok-key'
+    apiModelUrl: 'https://model.test',
+    apiModelKey: 'fake-api-key',
+    apiModelWebSearch: 'off'
   };
   const healthStore = createProviderHealthStore();
   const exaFp = computeProviderFingerprint('exa', config);
@@ -442,14 +448,14 @@ test('cutoff reaches each index HTTP transport',async t=>{
   for (const id of ['tavily','serper','exa']) {const f=qualityFixture(t,{blocked:[id]});await f.run();assert.equal(f.signals[id].aborted,true,id);}
 });
 test('late failures cannot undo provider or global resets',()=>{
-  const s=createProviderHealthStore(), id='grok';for(const target of [id,id,undefined]){const gen=s.getGeneration(id);s.clearCooldown(target);assert.equal(s.recordFailure(id,'fp',new Error('HTTP 401'),[],{generation:gen}).stale,true);assert.equal(s.getCooldown(id,'fp').inCooldown,false);}
+  const s=createProviderHealthStore(), id='apimodel';for(const target of [id,id,undefined]){const gen=s.getGeneration(id);s.clearCooldown(target);assert.equal(s.recordFailure(id,'fp',new Error('HTTP 401'),[],{generation:gen}).stale,true);assert.equal(s.getCooldown(id,'fp').inCooldown,false);}
 });
 test('URL research auto returns short text directly, questions request synthesis',async t=>{
-  const orig=globalThis.fetch;t.after(()=>globalThis.fetch=orig);let grokCalls=0;
-  globalThis.fetch=async(u)=>{if(String(u).includes('grok.test')){grokCalls++;return jsonResponse({choices:[{message:{content:'fixture answer'}}]});}return new Response('Short fixture article.');};
-  const opts={input:'https://article.test/page',config:{grokApiUrl:'https://grok.test/v1',grokApiKey:'fixture',grokModel:'fixture'},summarize:'auto'};
-  const short=await executeSmartResearch(opts);assert.equal(short.summarize,false);assert.ok(short.summarySkippedReason);assert.equal(grokCalls,0);
-  const asked=await executeSmartResearch({...opts,question:'What does it say?'});assert.equal(asked.summarize,true);assert.ok(grokCalls>0);
+  const orig=globalThis.fetch;t.after(()=>globalThis.fetch=orig);let apiModelCalls=0;
+  globalThis.fetch=async(u)=>{if(String(u).includes('model.test')){apiModelCalls++;return jsonResponse({choices:[{message:{content:'fixture answer'}}]});}return new Response('Short fixture article.');};
+  const opts={input:'https://article.test/page',config:{apiModelUrl:'https://model.test/v1',apiModelKey:'fixture',apiModel:'fixture',apiModelWebSearch:'off'},summarize:'auto'};
+  const short=await executeSmartResearch(opts);assert.equal(short.summarize,false);assert.ok(short.summarySkippedReason);assert.equal(apiModelCalls,0);
+  const asked=await executeSmartResearch({...opts,question:'What does it say?'});assert.equal(asked.summarize,true);assert.ok(apiModelCalls>0);
 });
 
 test('Search-2api rejects HTTP 200 error frames without using partial output as evidence', async t => {

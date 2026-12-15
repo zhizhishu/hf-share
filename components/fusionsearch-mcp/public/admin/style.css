@@ -116,7 +116,7 @@ summary { width: fit-content; cursor: pointer; color: var(--sub); font-size: 13p
 .provider-option.active small { color: #e6e6df; }
 .provider-option small { display: block; }
 .provider-panel > * + *, .model-picker > * + * { margin-top: 7px; }
-.grok-chain { list-style: none; margin: 0; padding: 0; }
+.apimodel-chain { list-style: none; margin: 0; padding: 0; }
 .chain-item, .chain-empty { display: flex; gap: 6px 8px; flex-wrap: wrap; align-items: center; border: 1px solid var(--rule); padding: 4px 7px; background: var(--well); }
 .chain-item + .chain-item { border-top: 0; }
 .chain-rank { border-right: 1px solid var(--rule); padding-right: 7px; color: var(--muted-foreground); }

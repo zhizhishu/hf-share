@@ -1084,6 +1084,6 @@ test('banned old Space default and stale five-source wording are gone', () => {
   assert.equal(/five provider layers/.test(source), false);
   assert.match(
     source,
-    /eight provider layers: LibreSearch, Search-2api, Grok\/OpenAI-compatible, Tavily, Firecrawl, Perplexity, Serper, and Exa/
+    /eight provider layers: LibreSearch, Search-2api, API Model, Tavily, Firecrawl, Perplexity, Serper, and Exa/
   );
 });

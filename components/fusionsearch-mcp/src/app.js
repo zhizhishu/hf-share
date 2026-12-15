@@ -14,10 +14,15 @@ import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { executeSearch, resolveQuery, buildSummaryLines } from './searchClient.js';
 import {
-  DEFAULT_GROK_SYSTEM_PROMPT,
+  API_MODEL_FIELD_ALIASES,
+  DEFAULT_API_MODEL,
+  DEFAULT_API_MODEL_SYSTEM_PROMPT,
+  DEFAULT_API_MODEL_WEB_SEARCH_PROMPT,
+  normalizeApiModelConfig,
+  normalizeApiModelWebSearch,
   buildFusionConfigInfo,
   executeFirecrawlFetch,
-  executeGrokWebSearch,
+  executeApiModelWebSearch,
   executeTavilyExtractOnly,
   executeTavilyFetch,
   executeTavilyMap,
@@ -29,6 +34,8 @@ import {
 import { executeSerperSearch, getSerperPublicConfig } from './serperClient.js';
 import { executeExaSearch, getExaPublicConfig } from './exaClient.js';
 import {
+  API_MODEL_ENV_NAMES,
+  normalizeServiceId,
   buildKeyReveal,
   buildKeyStatus,
   buildMonitoringSnapshot,
@@ -64,13 +71,18 @@ export const DEFAULT_CONFIG = {
   searchShChatEndpoint: '',
   searchShApiKey: '',
   searchShProjectUrl: 'https://github.com/lza6/Search-2api',
-  grokApiUrl: '',
-  grokApiKey: '',
-  grokModel: 'grok-4.7,grok-4.6',
-  grokReasoningEffort: 'high',
-  grokTotalTimeoutMs: 180_000,
-  grokIdleTimeoutMs: 30_000,
-  grokSystemPrompt: DEFAULT_GROK_SYSTEM_PROMPT,
+  apiModelUrl: '',
+  apiModelKey: '',
+  apiModel: DEFAULT_API_MODEL,
+  apiModelWebSearch: 'search',
+  apiModelReasoningEffort: 'high',
+  apiModelTotalTimeoutMs: 180_000,
+  apiModelIdleTimeoutMs: 30_000,
+  apiModelTtfbTimeoutMs: 60_000,
+  apiModelFallbackUrl: '',
+  apiModelFallbackKey: '',
+  apiModelFallbackModel: '',
+  apiModelSystemPrompt: DEFAULT_API_MODEL_SYSTEM_PROMPT,
   tavilyEnabled: true,
   tavilyProvider: 'rest',
   tavilyApiUrl: 'https://api.tavily.com',
@@ -112,13 +124,18 @@ const HF_SECRET_OPTIONS = [
   { key: 'API_MASTER_KEY', label: 'Search-2api bearer token', multiline: false },
   { key: 'SEARCH_SH_API_KEY', label: 'External Search-2api bearer token', multiline: false },
   { key: 'SEARCH_SH_CHAT_ENDPOINT', label: 'Search-2api chat endpoint', multiline: false },
-  { key: 'GROK_API_URL', label: 'Grok/OpenAI-compatible URL', multiline: false },
-  { key: 'GROK_API_KEY', label: 'Grok API key', multiline: false },
-  { key: 'GROK_MODEL', label: 'Grok model', multiline: false },
-  { key: 'GROK_REASONING_EFFORT', label: 'Grok reasoning effort: low/medium/high/xhigh/off', multiline: false },
-  { key: 'GROK_SUMMARY_TIMEOUT_MS', label: 'Grok synthesis total timeout ms (default 180000)', multiline: false },
-  { key: 'GROK_IDLE_TIMEOUT_MS', label: 'Grok stream idle timeout ms (default 30000)', multiline: false },
-  { key: 'GROK_SYSTEM_PROMPT', label: 'Grok system prompt', multiline: true },
+  { key: 'API_MODEL_URL', label: 'API Model/OpenAI-compatible URL', multiline: false },
+  { key: 'API_MODEL_KEY', label: 'API Model API key', multiline: false },
+  { key: 'API_MODEL', label: 'API Model priority list', multiline: false },
+  { key: 'API_MODEL_WEB_SEARCH', label: 'API Model web search: search/synthesis/both/off', multiline: false },
+  { key: 'API_MODEL_REASONING_EFFORT', label: 'API Model reasoning effort: low/medium/high/xhigh/off', multiline: false },
+  { key: 'API_MODEL_SUMMARY_TIMEOUT_MS', label: 'API Model synthesis total timeout ms (default 180000)', multiline: false },
+  { key: 'API_MODEL_IDLE_TIMEOUT_MS', label: 'API Model stream idle timeout ms (default 30000)', multiline: false },
+  { key: 'API_MODEL_TTFB_TIMEOUT_MS', label: 'API Model first byte timeout ms (default 60000)', multiline: false },
+  { key: 'API_MODEL_FALLBACK_URL', label: 'API Model fallback URL', multiline: false },
+  { key: 'API_MODEL_FALLBACK_KEY', label: 'API Model fallback API key', multiline: false },
+  { key: 'API_MODEL_FALLBACK_MODEL', label: 'API Model fallback models', multiline: false },
+  { key: 'API_MODEL_SYSTEM_PROMPT', label: 'API Model system prompt', multiline: true },
   { key: 'TAVILY_ENABLED', label: 'Tavily enabled', multiline: false },
   { key: 'TAVILY_PROVIDER', label: 'Tavily provider: rest or mcp', multiline: false },
   { key: 'TAVILY_API_URL', label: 'Tavily REST API URL', multiline: false },
@@ -144,22 +161,27 @@ const HF_SECRET_OPTIONS = [
 ];
 const HF_SECRET_KEYS = HF_SECRET_OPTIONS.map((item) => item.key);
 
-// HF Space 的配置分两类存储：secrets（隐藏值）与 variables（明文可见）。**同一个 key 同时
-// 出现在两类里，HF 会直接拒绝注入配置**：runtime.stage 变 CONFIG_ERROR，报
-// "Collision on variables and secrets names"，整个 Space 起不来。2026-07 线上 alphaeee/claw
-// 就是这么挂的——Admin 保存 Grok 模型时用 /secrets 端点写了 GROK_MODEL，而它在 Space 里
-// 本来是 Variable。
-//
-// 又因为 src/server.js 是 `process.env.X ?? runtimeConfig.X`，env 永远盖过 runtime.json：
-// 写错类型 = 用户改完看着生效、重启即回滚，表现出来就是"改不动"。
-// 规则：真密钥走 secrets；端点 / 模型 / 开关这类非机密值走 variables。
-// 写入时以该 key 在 HF 上的**既有类型**为准（见 writeHfEntries），两边都没有才用下面的默认。
+// A name shared by HF Variables and Secrets prevents the Space from starting.
+// API Model writes require a verified type, including when a legacy name is supplied.
 const HF_VARIABLE_KEYS = new Set([
+  'API_MODEL_URL',
+  'API_MODEL',
+  'APIMODEL',
+  'API_MODEL_WEB_SEARCH',
+  'API_MODEL_REASONING_EFFORT',
+  'API_MODEL_SUMMARY_TIMEOUT_MS',
+  'API_MODEL_IDLE_TIMEOUT_MS',
+  'API_MODEL_TTFB_TIMEOUT_MS',
+  'API_MODEL_FALLBACK_URL',
+  'API_MODEL_FALLBACK_MODEL',
   'GROK_API_URL',
   'GROK_MODEL',
   'GROK_REASONING_EFFORT',
   'GROK_SUMMARY_TIMEOUT_MS',
   'GROK_IDLE_TIMEOUT_MS',
+  'GROK_TTFB_TIMEOUT_MS',
+  'GROK_FALLBACK_API_URL',
+  'GROK_FALLBACK_MODEL',
   'SERPER_API_URL',
   'EXA_API_URL'
 ]);
@@ -178,10 +200,14 @@ const KEY_CENTER_FIELDS = {
   libresearchEndpoint: { configField: 'searchEndpoint', hfKey: 'SEARCH_ENDPOINT', kind: 'plain' },
   search2apiBearer: { configField: 'searchShApiKey', hfKey: 'SEARCH_SH_API_KEY', kind: 'secret' },
   search2apiCookie: { configField: null, hfKey: 'SEARCH_SH_COOKIE', kind: 'env-only' },
-  grokApiUrl: { configField: 'grokApiUrl', hfKey: 'GROK_API_URL', kind: 'variable' },
-  grokModel: { configField: 'grokModel', hfKey: 'GROK_MODEL', kind: 'variable' },
-  grokReasoningEffort: { configField: 'grokReasoningEffort', hfKey: 'GROK_REASONING_EFFORT', kind: 'variable' },
-  grokApiKey: { configField: 'grokApiKey', hfKey: 'GROK_API_KEY', kind: 'secret' },
+  apiModelUrl: { configField: 'apiModelUrl', hfKey: 'API_MODEL_URL', kind: 'variable' },
+  apiModel: { configField: 'apiModel', hfKey: 'API_MODEL', kind: 'variable' },
+  apiModelWebSearch: { configField: 'apiModelWebSearch', hfKey: 'API_MODEL_WEB_SEARCH', kind: 'variable' },
+  apiModelReasoningEffort: { configField: 'apiModelReasoningEffort', hfKey: 'API_MODEL_REASONING_EFFORT', kind: 'variable' },
+  apiModelKey: { configField: 'apiModelKey', hfKey: 'API_MODEL_KEY', kind: 'secret' },
+  apiModelFallbackUrl: { configField: 'apiModelFallbackUrl', hfKey: 'API_MODEL_FALLBACK_URL', kind: 'variable' },
+  apiModelFallbackModel: { configField: 'apiModelFallbackModel', hfKey: 'API_MODEL_FALLBACK_MODEL', kind: 'variable' },
+  apiModelFallbackKey: { configField: 'apiModelFallbackKey', hfKey: 'API_MODEL_FALLBACK_KEY', kind: 'secret' },
   tavilyApiKey: { configField: 'tavilyApiKey', hfKey: 'TAVILY_API_KEY', kind: 'secret' },
   tavilyMcpToken: { configField: 'tavilyMcpToken', hfKey: 'TAVILY_MCP_TOKEN', kind: 'secret' },
   firecrawlApiKey: { configField: 'firecrawlApiKey', hfKey: 'FIRECRAWL_API_KEY', kind: 'secret' },
@@ -196,6 +222,28 @@ const KEY_CENTER_FIELDS = {
   searxngEngineProxy: { configField: null, hfKey: 'SEARXNG_ENGINE_PROXY_URL', kind: 'env-only' },
   searxngProxy: { configField: null, hfKey: 'SEARXNG_PROXY_URL', kind: 'env-only' }
 };
+const legacyAdminFields = {
+  ...API_MODEL_FIELD_ALIASES,
+  clearGrokApiKey: 'clearApiModelKey',
+  clearGrokFallbackApiKey: 'clearApiModelFallbackKey',
+  syncGrokHfSecrets: 'syncApiModelHfSecrets',
+  grokHfToken: 'apiModelHfToken'
+};
+for (const [legacy, field] of Object.entries(API_MODEL_FIELD_ALIASES)) {
+  if (KEY_CENTER_FIELDS[field]) KEY_CENTER_FIELDS[legacy] = KEY_CENTER_FIELDS[field];
+}
+
+// Keep intentional empty values (e.g. reset the prompt); validate aliases exactly like primary names.
+function normalizeAdminFields(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+  const next = { ...input };
+  for (const [legacy, field] of Object.entries(legacyAdminFields)) {
+    if (!Object.hasOwn(next, legacy)) continue;
+    if (next[field] == null || (typeof next[field] === 'string' && !next[field].trim())) next[field] = next[legacy];
+  }
+  return next;
+}
+
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
   'keep-alive',
@@ -242,21 +290,33 @@ const adminDefaultParamsSchema = z.object({
   category_general: z.string().trim().optional()
 });
 
-const adminConfigUpdateSchema = z.object({
+// Endpoints are public variables; never accept embedded credentials.
+function validApiModelUrl(value) {
+  return !value || Boolean(getFusionPublicConfig({ apiModelFallbackUrl: value }).apiModelFallbackUrl);
+}
+
+const webSearchMode = z.enum(['search', 'synthesis', 'both', 'off']);
+const adminConfigUpdateSchema = z.preprocess(normalizeAdminFields, z.object({
   searchEndpoint: z.string().trim().url().optional(),
   searchShChatEndpoint: z.union([z.string().trim().url(), z.literal('')]).optional(),
   searchShApiKey: z.string().optional(),
   clearSearchShApiKey: z.boolean().optional(),
-  grokApiUrl: z.union([z.string().trim().url(), z.literal('')]).optional(),
-  grokApiKey: z.string().optional(),
-  clearGrokApiKey: z.boolean().optional(),
-  grokModel: z.string().trim().optional(),
-  grokReasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'off']).optional(),
-  grokTotalTimeoutMs: z.number().int().min(3000).max(600_000).optional(),
-  grokIdleTimeoutMs: z.number().int().min(2000).max(600_000).optional(),
-  syncGrokHfSecrets: z.boolean().optional(),
-  grokHfToken: z.string().trim().optional(),
-  grokSystemPrompt: z.string().trim().optional(),
+  apiModelUrl: z.string().trim().refine(validApiModelUrl).optional(),
+  apiModelKey: z.string().optional(),
+  clearApiModelKey: z.boolean().optional(),
+  apiModel: z.string().trim().optional(),
+  apiModelWebSearch: webSearchMode.optional(),
+  apiModelReasoningEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'off']).optional(),
+  apiModelTotalTimeoutMs: z.number().int().min(3000).max(600_000).optional(),
+  apiModelIdleTimeoutMs: z.number().int().min(2000).max(600_000).optional(),
+  apiModelTtfbTimeoutMs: z.number().int().min(2000).max(600_000).optional(),
+  apiModelFallbackUrl: z.string().trim().refine(validApiModelUrl).optional(),
+  apiModelFallbackKey: z.string().optional(),
+  clearApiModelFallbackKey: z.boolean().optional(),
+  apiModelFallbackModel: z.string().trim().optional(),
+  syncApiModelHfSecrets: z.boolean().optional(),
+  apiModelHfToken: z.string().trim().optional(),
+  apiModelSystemPrompt: z.string().trim().optional(),
   tavilyEnabled: z.boolean().optional(),
   tavilyProvider: z.enum(['rest', 'mcp']).optional(),
   tavilyApiUrl: z.union([z.string().trim().url(), z.literal('')]).optional(),
@@ -279,7 +339,7 @@ const adminConfigUpdateSchema = z.object({
   clearExaApiKey: z.boolean().optional(),
   perplexityModel: z.string().trim().optional(),
   defaultParams: adminDefaultParamsSchema.optional()
-});
+}));
 
 const optionalTokenSchema = z.preprocess(
   (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
@@ -312,9 +372,9 @@ const monitoringProbeSchema = z.object({
 }).strict();
 
 const adminTestProviders = Object.freeze({
-  search: 'libresearch', 'search-sh': 'search2api', 'search2api-status': 'search2api', grok: 'grok',
+  search: 'libresearch', 'search-sh': 'search2api', 'search2api-status': 'search2api', apimodel: 'apimodel', grok: 'apimodel',
   'tavily-search': 'tavily', 'tavily-fetch': 'tavily', 'fusion-fetch': 'tavily', 'firecrawl-fetch': 'firecrawl',
-  'fusion-map': 'tavily', perplexity: 'perplexity', serper: 'serper', exa: 'exa', 'fusion-models': 'grok'
+  'fusion-map': 'tavily', perplexity: 'perplexity', serper: 'serper', exa: 'exa', 'fusion-models': 'apimodel'
 });
 
 function trackAdminTest(action, res) {
@@ -322,7 +382,8 @@ function trackAdminTest(action, res) {
   let passed = false;
   const json = res.json;
   res.json = function (payload) {
-    passed = payload?.ok === true && (action !== 'search2api-status' || (payload.upstream?.ok === true && payload.runtime?.models?.ok === true));
+    passed = payload?.ok === true && (action !== 'fusion-map' || payload.source === 'tavily')
+      && (action !== 'search2api-status' || (payload.upstream?.ok === true && payload.runtime?.models?.ok === true));
     return json.call(this, payload);
   };
   let logged = false;
@@ -339,15 +400,20 @@ function trackAdminTest(action, res) {
   res.once('close', () => finish(false));
 }
 
+// Older admin clients may submit an old HF name. Never write back to that namespace.
+const legacyHfNames = new Map(Object.values(API_MODEL_ENV_NAMES).flatMap(([key, ...aliases]) =>
+  aliases.map((alias) => [alias, key])));
+
 const hfSecretUpdateSchema = z.object({
   hfToken: z.string().trim().optional(),
   secrets: z
     .array(
       z.object({
-        key: z.enum(HF_SECRET_KEYS),
+        key: z.preprocess((key) => legacyHfNames.get(key) ?? key, z.enum(HF_SECRET_KEYS)),
         value: z.string().min(1).max(50_000),
         description: z.string().trim().max(300).optional()
-      })
+      }).refine((edit) => !['API_MODEL_URL', 'API_MODEL_FALLBACK_URL'].includes(edit.key) || validApiModelUrl(edit.value))
+        .refine((edit) => edit.key !== 'API_MODEL_WEB_SEARCH' || webSearchMode.safeParse(edit.value).success)
     )
     .min(1)
     .max(HF_SECRET_KEYS.length)
@@ -360,7 +426,9 @@ const keyCenterUpdateSchema = z.object({
         id: z.enum(Object.keys(KEY_CENTER_FIELDS)),
         value: z.string().max(50_000).optional(),
         clear: z.boolean().optional()
-      })
+      }).refine((edit) => !['apiModelUrl', 'apiModelFallbackUrl'].includes(KEY_CENTER_FIELDS[edit.id].configField)
+        || edit.clear || validApiModelUrl(edit.value))
+        .refine((edit) => KEY_CENTER_FIELDS[edit.id].configField !== 'apiModelWebSearch' || (!edit.clear && webSearchMode.safeParse(edit.value).success))
     )
     .max(Object.keys(KEY_CENTER_FIELDS).length)
     .optional()
@@ -384,11 +452,12 @@ const adminSearchShTestSchema = z.object({
   model: z.string().trim().optional()
 });
 
-const adminGrokTestSchema = z.object({
+const adminApiModelTestSchema = z.object({
   query: z.string().trim().min(1).default('test'),
   platform: z.string().trim().optional(),
   model: z.string().trim().optional(),
-  extraSources: z.number().int().min(0).max(10).optional()
+  extraSources: z.number().int().min(0).max(10).optional(),
+  webSearch: z.boolean().default(false)
 });
 
 const adminTavilySearchTestSchema = z.object({
@@ -1261,7 +1330,8 @@ async function requestHfJson(config, { method = 'GET', token, body, kind = 'secr
   return payload;
 }
 
-// Writes HF Space config, one request per key. Before writing it reads (once per call) which
+// For strict entries (including API Model), skip writes on any type conflict or incomplete listing.
+// Other entries keep the existing HF repair policy. Read once per call which
 // keys live as secrets and as variables, then:
 //   1. when a key exists on both sides the Space is already collided — keep the semantically
 //      right side (HF_VARIABLE_KEYS → variable) and DELETE the twin, otherwise HF keeps
@@ -1272,12 +1342,16 @@ export async function writeHfEntries(config, { token, entries }) {
   const results = [];
   let known = null;
   const loadKnown = async () => {
-    const state = { secret: new Set(), variable: new Set() };
+    const state = { secret: new Set(), variable: new Set(), complete: true };
     for (const kind of ['secret', 'variable']) {
       try {
         const payload = await requestHfJson(config, { token, kind });
-        state[kind] = new Set(normalizeHfRows(payload).map((row) => row.key));
+        const rows = normalizeHfRows(payload);
+        if (!payload || typeof payload !== 'object' || typeof payload.text === 'string'
+            || rows.length !== Object.keys(payload).length) state.complete = false;
+        state[kind] = new Set(rows.map((row) => row.key));
       } catch (error) {
+        state.complete = false;
         logEvent('warn', 'hf-secrets', 'HF config listing failed', {
           kind,
           error: String(error?.message || error)
@@ -1288,10 +1362,17 @@ export async function writeHfEntries(config, { token, entries }) {
   };
 
   for (const item of entries) {
+    const strictKind = /^(?:API_MODEL(?:_|$)|APIMODEL$|GROK_)/u.test(item.key) || item.requireVariable === true;
     try {
       known = known ?? (await loadKnown());
       const preferred = HF_VARIABLE_KEYS.has(item.key) ? 'variable' : 'secret';
       const twin = preferred === 'variable' ? 'secret' : 'variable';
+      // Never follow a mistyped variable with a secret, create a collision, or
+      // let an MCP model switch delete a pre-existing secret.
+      if (strictKind && (!known.complete || known[twin].has(item.key))) {
+        results.push({ key: item.key, ok: false, error: { code: known.complete ? 'HF_TYPE_CONFLICT' : 'HF_LIST_FAILED' } });
+        continue;
+      }
       if (known[preferred].has(item.key) && known[twin].has(item.key)) {
         await requestHfJson(config, { method: 'DELETE', token, kind: twin, body: { key: item.key } });
         known[twin].delete(item.key);
@@ -1314,7 +1395,8 @@ export async function writeHfEntries(config, { token, entries }) {
       known[kind].add(item.key);
       results.push({ key: item.key, ok: true, type: kind });
     } catch (error) {
-      results.push({ key: item.key, ok: false, error: formatHfApiError(error) });
+      results.push({ key: item.key, ok: false,
+        error: strictKind ? { message: describeProviderFailure(error) } : formatHfApiError(error) });
     }
   }
   return results;
@@ -2410,7 +2492,7 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
     const smartFetchShape = {
       url: z.string().trim().min(1).describe('网页 URL，可省略 https:// 但需要像 example.com/path 这样的域名'),
       question: z.string().trim().describe('可选：针对网页内容要回答的问题').optional(),
-      summarize: z.boolean().describe('是否让 Grok 基于抓取内容总结，默认 false').optional(),
+      summarize: z.boolean().describe('是否让 API Model 基于抓取内容总结，默认 false').optional(),
       timeoutMs: z.number().int().min(5000).max(240000).describe('每个 provider 请求超时毫秒数').optional()
     };
     const smartFetchSchema = z.object(smartFetchShape);
@@ -2418,7 +2500,7 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
       'smart_fetch',
       {
         title: 'Smart Fetch',
-        description: 'Fusion Orchestrator 网页证据管线：Tavily Extract -> Firecrawl Scrape -> HTML fetch，归一化正文证据并可让 Grok 总结',
+        description: 'Fusion Orchestrator 网页证据管线：Tavily Extract -> Firecrawl Scrape -> HTML fetch，归一化正文证据并可让 API Model 总结',
         inputSchema: smartFetchShape
       },
       async (input, extra) => {
@@ -2464,7 +2546,7 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
       deep: z.boolean().describe('是否抓取前 2 个候选网页正文，默认 false 以节省额度。显式给出时覆盖档位预设').optional(),
       // SmartSearch v2 契约 §4：兼容布尔的同时接受 'true'/'false'/'auto' 字符串（auto=按问题
       // 与证据量自动决定是否汇总）。扁平 union 不用嵌套 schema，老客户端传 boolean 不受影响。
-      summarize: z.union([z.boolean(), z.enum(['true', 'false', 'auto'])]).describe('是否交给 Grok 汇总，默认 true；可传布尔或 "true"/"false"/"auto"（auto=自动判断）。Grok 失败时仍返回证据。显式给出时覆盖档位预设').optional(),
+      summarize: z.union([z.boolean(), z.enum(['true', 'false', 'auto'])]).describe('是否交给 API Model 汇总，默认 true；可传布尔或 "true"/"false"/"auto"（auto=自动判断）。API Model 失败时仍返回证据。显式给出时覆盖档位预设').optional(),
       timeoutMs: z.number().int().min(5000).max(240000).describe('请求超时毫秒数').optional()
     };
     const smartResearchSchema = z.object(smartResearchShape);
@@ -2472,7 +2554,7 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
       'smart_research',
       {
         title: 'Smart Research',
-        description: 'Fusion Orchestrator 研究入口：自动识别 URL/问题，多源检索、证据归一、去重排序、交叉验证，再由 Grok 合成答案',
+        description: 'Fusion Orchestrator 研究入口：自动识别 URL/问题，多源检索、证据归一、去重排序、交叉验证，再由 API Model 合成答案',
         inputSchema: smartResearchShape
       },
       async (input, extra) => {
@@ -2527,7 +2609,7 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
       'fusion_status',
       {
         title: 'FusionSearch Status',
-        description: '返回 LibreSearch、Search-2api、Grok、Tavily、Firecrawl 的最近健康状态和脱敏 Key 状态',
+        description: '返回 LibreSearch、Search-2api、API Model、Tavily、Firecrawl 的最近健康状态和脱敏 Key 状态',
         inputSchema: statusShape
       },
       async (input) => {
@@ -2549,16 +2631,16 @@ function createPrecisionTools(server, config, sourceCache, { includeSearch = tru
   }
 }
 
-function createFusionSearchTools(server, config, sourceCache, persistConfig) {
+function createFusionSearchTools(server, config, sourceCache, persistConfig, canSyncHf) {
   const configShape = {
-    testConnection: z.boolean().describe('是否测试 Grok /models 连接').optional()
+    testConnection: z.boolean().describe('是否测试 API Model /models 连接').optional()
   };
   const configSchema = z.object(configShape);
   server.registerTool(
     'fusion_config',
     {
       title: 'FusionSearch 配置诊断',
-      description: '返回 Grok/Tavily/Firecrawl 配置状态，API Key 自动脱敏',
+      description: '返回 API Model/Tavily/Firecrawl 配置状态，API Key 自动脱敏',
       inputSchema: configShape
     },
     async (input) => {
@@ -2569,21 +2651,35 @@ function createFusionSearchTools(server, config, sourceCache, persistConfig) {
   );
 
   const switchModelShape = {
-    model: z.string().trim().min(1).describe('新的默认 Grok 模型 ID')
+    model: z.string().trim().min(1).describe('新的默认 API Model 模型 ID'),
+    syncHf: z.boolean().optional().describe('显式同步到 HF Variable API_MODEL（需启用 MCP 鉴权）')
   };
   const switchModelSchema = z.object(switchModelShape);
   server.registerTool(
     'fusion_switch_model',
     {
       title: 'FusionSearch 模型切换',
-      description: '切换默认 Grok 模型并持久化到 runtime 配置',
+      description: '切换默认 API Model 模型并持久化到 runtime 配置',
       inputSchema: switchModelShape
     },
-    async (input) => {
-      const { model } = await switchModelSchema.parseAsync(input);
-      const previous = config.grokModel;
-      config.grokModel = model;
+    async (input, extra) => {
+      const { model, syncHf } = await switchModelSchema.parseAsync(input);
+      const previous = config.apiModel;
+      config.apiModel = model;
       await persistConfig();
+      defaultProviderHealth.clearCooldown('apimodel');
+      let hfSync;
+      if (syncHf) {
+        const token = resolveHfWriteToken();
+        // requireMcp permits anonymous calls when no MCP token is configured.
+        // Such a call must never exercise the server's HF write credential.
+        if (!canSyncHf(extra?.requestInfo?.headers)) hfSync = { ok: false, error: { code: 'MCP_AUTH_REQUIRED' } };
+        else if (!resolveHfSpaceId(config)) hfSync = { ok: false, error: { code: 'HF_SPACE_ID_MISSING' } };
+        else if (!token) hfSync = { ok: false, error: { code: 'HF_WRITE_TOKEN_MISSING' } };
+        else [hfSync] = await writeHfEntries(config, { token, entries: [{ key: 'API_MODEL', value: model, requireVariable: true }] });
+      }
+      const modelEnv = API_MODEL_ENV_NAMES.apiModel.find((name) => process.env[name]?.trim());
+      const overridden = !hfSync?.ok && modelEnv && process.env[modelEnv].trim() !== model;
       return {
         content: [
           {
@@ -2592,8 +2688,10 @@ function createFusionSearchTools(server, config, sourceCache, persistConfig) {
               {
                 ok: true,
                 previous_model: previous,
-                current_model: config.grokModel,
-                message: `模型已从 ${previous} 切换到 ${config.grokModel}`
+                current_model: model,
+                message: `模型已从 ${previous} 切换到 ${model}`,
+                hf_sync: hfSync,
+                warning: overridden ? `当前进程存在环境变量 ${modelEnv}，重启后会被覆盖，建议同步 HF Variable API_MODEL` : undefined
               },
               null,
               2
@@ -2691,8 +2789,8 @@ function buildProvidersAdminPayload(config, monitoring) {
         }
       };
     }
-    if (id === 'grok') {
-      return { url: fusion.grokApiUrl || '', model: fusion.grokModel || '' };
+    if (id === 'apimodel') {
+      return { url: fusion.apiModelUrl || '', model: fusion.apiModel || '' };
     }
     if (id === 'tavily') {
       return {
@@ -2767,7 +2865,7 @@ export function createApp(userConfig = {}) {
     runtimeConfigPath,
     saveRuntimeConfig,
     ...restUserConfig
-  } = userConfig;
+  } = normalizeApiModelConfig(userConfig);
 
   const sanitizedConfig = Object.fromEntries(
     Object.entries(restUserConfig).filter(([, value]) => value !== undefined)
@@ -2776,6 +2874,7 @@ export function createApp(userConfig = {}) {
   const config = {
     ...DEFAULT_CONFIG,
     ...sanitizedConfig,
+    apiModelWebSearch: normalizeApiModelWebSearch(sanitizedConfig.apiModelWebSearch),
     defaultParams: {
       ...DEFAULT_CONFIG.defaultParams,
       ...(userDefaultParams ?? {})
@@ -2866,13 +2965,8 @@ export function createApp(userConfig = {}) {
       adminToken: Boolean(process.env.ADMIN_TOKEN),
       sessionSecret: Boolean(process.env.SESSION_SECRET),
       mcpAuthToken: Boolean(process.env.MCP_AUTH_TOKEN),
-      grokApiUrl: Boolean(process.env.GROK_API_URL),
-      grokApiKey: Boolean(process.env.GROK_API_KEY),
-      grokModel: Boolean(process.env.GROK_MODEL),
-      grokReasoningEffort: Boolean(process.env.GROK_REASONING_EFFORT),
-      grokSummaryTimeoutMs: Boolean(process.env.GROK_SUMMARY_TIMEOUT_MS),
-      grokIdleTimeoutMs: Boolean(process.env.GROK_IDLE_TIMEOUT_MS),
-      grokSystemPrompt: Boolean(process.env.GROK_SYSTEM_PROMPT),
+      ...Object.fromEntries(Object.entries(API_MODEL_ENV_NAMES).map(([field, names]) =>
+        [field, names.some((name) => Boolean(process.env[name]?.trim()))])),
       tavilyProvider: Boolean(process.env.TAVILY_PROVIDER || process.env.TAVILY_MODE),
       tavilyApiKey: Boolean(process.env.TAVILY_API_KEY),
       tavilyMcpUrl: Boolean(process.env.TAVILY_MCP_URL),
@@ -2914,13 +3008,18 @@ export function createApp(userConfig = {}) {
       adminToken: config.adminToken,
       sessionSecret: config.sessionSecret,
       mcpAuthToken: config.mcpAuthToken,
-      grokApiUrl: config.grokApiUrl,
-      grokApiKey: config.grokApiKey,
-      grokModel: config.grokModel,
-      grokReasoningEffort: config.grokReasoningEffort,
-      grokTotalTimeoutMs: config.grokTotalTimeoutMs,
-      grokIdleTimeoutMs: config.grokIdleTimeoutMs,
-      grokSystemPrompt: config.grokSystemPrompt,
+      apiModelUrl: config.apiModelUrl,
+      apiModelKey: config.apiModelKey,
+      apiModel: config.apiModel,
+      apiModelWebSearch: config.apiModelWebSearch,
+      apiModelReasoningEffort: config.apiModelReasoningEffort,
+      apiModelTotalTimeoutMs: config.apiModelTotalTimeoutMs,
+      apiModelIdleTimeoutMs: config.apiModelIdleTimeoutMs,
+      apiModelTtfbTimeoutMs: config.apiModelTtfbTimeoutMs,
+      apiModelFallbackUrl: config.apiModelFallbackUrl,
+      apiModelFallbackKey: config.apiModelFallbackKey,
+      apiModelFallbackModel: config.apiModelFallbackModel,
+      apiModelSystemPrompt: config.apiModelSystemPrompt,
       tavilyEnabled: config.tavilyEnabled,
       tavilyProvider: config.tavilyProvider,
       tavilyApiUrl: config.tavilyApiUrl,
@@ -3316,7 +3415,11 @@ export function createApp(userConfig = {}) {
     let adminChanged = false;
     let mcpChanged = false;
 
+    const provided = new Set(next.edits.filter((edit) => edit.clear || edit.value?.trim()).map((edit) => edit.id));
     for (const edit of next.edits) {
+      const aliasTarget = API_MODEL_FIELD_ALIASES[edit.id];
+      if (aliasTarget && provided.has(aliasTarget)) continue;
+      if (aliasTarget) edit.id = aliasTarget;
       const spec = KEY_CENTER_FIELDS[edit.id];
       if (!spec) continue;
       const clear = Boolean(edit.clear);
@@ -3448,21 +3551,27 @@ export function createApp(userConfig = {}) {
     });
   }));
 
+  // The fallback credential is write-only for both generations of env names.
+  const ownerEnvEntries = () => Object.entries(process.env).filter(([name, value]) =>
+    !/^(?:API_MODEL_FALLBACK_KEY|GROK_FALLBACK_API_KEY|apiModelFallbackKey|grokFallbackApiKey)$/iu.test(name) &&
+    (!/^(?:API_MODEL_URL|GROK_API_URL|API_MODEL_FALLBACK_URL|GROK_FALLBACK_API_URL|apiModelFallbackUrl|grokFallbackApiUrl)$/iu.test(name) || validApiModelUrl(value)));
+
   // Owner-only raw env reveal (admin-locked). HF Secrets are injected as container
   // env vars and HF never echoes them back; this lets the owner read the live values.
   // Protected by auth.requireAdmin (same gate as the rest of /api/admin/*).
   app.get('/api/admin/env-reveal', auth.requireAdmin, (_req, res) => {
     // 明文 env 响应：禁止任何中间缓存/浏览器缓存落盘。
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, env: { ...process.env } });
+    res.json({ ok: true, env: Object.fromEntries(ownerEnvEntries()) });
   });
 
   // Owner-only key viewer page (admin-locked): human-friendly copy page for live secrets.
   // Visit /api/admin/env-page after logging into /admin. Values come from container process.env (HF Secrets live state).
   app.get('/api/admin/env-page', auth.requireAdmin, (_req, res) => {
-    const pat = /KEY|TOKEN|SECRET|COOKIE|PASSWORD|PROMPT|ADMIN|SESSION|MCP|GROK|TAVILY|FIRECRAWL|SEARCH|SPACE_ID|_URL|ENDPOINT|PROVIDER|ENABLED|HF_|LIBRE/i;
+    res.setHeader('Cache-Control', 'no-store');
+    const pat = /KEY|TOKEN|SECRET|COOKIE|PASSWORD|PROMPT|ADMIN|SESSION|MCP|API_?MODEL|GROK|TAVILY|FIRECRAWL|SEARCH|SPACE_ID|_URL|ENDPOINT|PROVIDER|ENABLED|HF_|LIBRE/i;
     const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    const rows = Object.entries(process.env).filter(([k]) => pat.test(k)).sort((a, b) => a[0].localeCompare(b[0]));
+    const rows = ownerEnvEntries().filter(([k]) => pat.test(k)).sort((a, b) => a[0].localeCompare(b[0]));
     const items = rows.map(([k, v]) => `<div class="row"><div class="k">${esc(k)}</div><div class="vwrap"><code class="v">${esc(v)}</code><button class="cp" type="button">复制</button></div></div>`).join('');
     res.type('html').send(`<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>密钥中心 · FusionSearch</title><style>
 :root{--bg:#f4efe6;--card:#fbf8f1;--ink:#3b3a36;--mut:#8a8478;--line:#e7e0d2;--accent:#a98b5d}
@@ -3493,7 +3602,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
   });
 
   app.post(['/api/admin/monitoring/probe', '/api/admin/monitoring/probe/:id'], auth.requireAdmin, asyncHandler(async (req, res) => {
-    const providerId = req.params.id ?? null;
+    const providerId = normalizeServiceId(req.params.id ?? null);
     if (providerId !== null && !MONITOR_PROVIDER_IDS.includes(providerId)) {
       return res.status(400).json({ error: { code: 'UNKNOWN_PROVIDER', message: '不支持的检测渠道' } });
     }
@@ -3510,7 +3619,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
 
   // 手动立即解除某个渠道冷却（admin-only）：清完返回该渠道最新统一状态。
   app.post('/api/admin/providers/:id/reset-cooldown', auth.requireAdmin, (req, res) => {
-    const id = String(req.params.id || '');
+    const id = normalizeServiceId(String(req.params.id || ''));
     if (!getProviderProfile(id)) {
       res.status(404).json({
         error: {
@@ -3554,24 +3663,29 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     } else if (next.searchShApiKey !== undefined && next.searchShApiKey.trim()) {
       config.searchShApiKey = next.searchShApiKey.trim();
     }
-    if (next.grokApiUrl !== undefined) {
-      config.grokApiUrl = next.grokApiUrl || '';
+    if (next.apiModelUrl !== undefined) {
+      config.apiModelUrl = next.apiModelUrl || '';
     }
-    updateSecret(next.clearGrokApiKey, next.grokApiKey, 'grokApiKey');
-    if (next.grokModel !== undefined && next.grokModel) {
-      config.grokModel = next.grokModel;
+    updateSecret(next.clearApiModelKey, next.apiModelKey, 'apiModelKey');
+    updateSecret(next.clearApiModelFallbackKey, next.apiModelFallbackKey, 'apiModelFallbackKey');
+    if (next.apiModelFallbackUrl !== undefined) config.apiModelFallbackUrl = next.apiModelFallbackUrl;
+    if (next.apiModelFallbackModel !== undefined) config.apiModelFallbackModel = next.apiModelFallbackModel;
+    if (next.apiModelTtfbTimeoutMs !== undefined) config.apiModelTtfbTimeoutMs = next.apiModelTtfbTimeoutMs;
+    if (next.apiModel !== undefined && next.apiModel) {
+      config.apiModel = next.apiModel;
     }
-    if (next.grokReasoningEffort !== undefined) {
-      config.grokReasoningEffort = next.grokReasoningEffort;
+    if (next.apiModelWebSearch !== undefined) config.apiModelWebSearch = next.apiModelWebSearch;
+    if (next.apiModelReasoningEffort !== undefined) {
+      config.apiModelReasoningEffort = next.apiModelReasoningEffort;
     }
-    if (next.grokTotalTimeoutMs !== undefined) {
-      config.grokTotalTimeoutMs = next.grokTotalTimeoutMs;
+    if (next.apiModelTotalTimeoutMs !== undefined) {
+      config.apiModelTotalTimeoutMs = next.apiModelTotalTimeoutMs;
     }
-    if (next.grokIdleTimeoutMs !== undefined) {
-      config.grokIdleTimeoutMs = next.grokIdleTimeoutMs;
+    if (next.apiModelIdleTimeoutMs !== undefined) {
+      config.apiModelIdleTimeoutMs = next.apiModelIdleTimeoutMs;
     }
-    if (next.grokSystemPrompt !== undefined) {
-      config.grokSystemPrompt = next.grokSystemPrompt || DEFAULT_GROK_SYSTEM_PROMPT;
+    if (next.apiModelSystemPrompt !== undefined) {
+      config.apiModelSystemPrompt = next.apiModelSystemPrompt || DEFAULT_API_MODEL_SYSTEM_PROMPT;
     }
     if (next.tavilyEnabled !== undefined) {
       config.tavilyEnabled = next.tavilyEnabled;
@@ -3623,7 +3737,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     await persistConfig();
     // 配置保存成功后清掉全部渠道冷却：新配置应立刻能被真实调用验证，不被旧失败记录粘住。
     defaultProviderHealth.clearCooldown();
-    const hfSyncRequested = Boolean(next.syncGrokHfSecrets || next.grokHfToken);
+    const hfSyncRequested = Boolean(next.syncApiModelHfSecrets || next.apiModelHfToken);
     const hfSync = {
       requested: hfSyncRequested,
       ok: false,
@@ -3633,29 +3747,23 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     };
 
     if (hfSyncRequested) {
-      const token = resolveHfWriteToken(next.grokHfToken);
+      const token = resolveHfWriteToken(next.apiModelHfToken);
       const spaceId = resolveHfSpaceId(config);
       if (!spaceId) {
         hfSync.error = { code: 'HF_SPACE_ID_MISSING', message: 'HF_SPACE_ID/SPACE_ID is not configured' };
       } else if (!token) {
         hfSync.error = { code: 'HF_WRITE_TOKEN_MISSING', message: 'HF_WRITE_TOKEN is not configured' };
       } else {
-        // URL + model are non-secret endpoints/models: they live in HF Variables, and writing
-        // them as Secrets is exactly what collides with the existing Variable of the same name.
-        // writeHfEntries picks the existing type and clears a duplicate twin if one exists.
-        const grokEntries = [
-          {
-            key: 'GROK_API_URL',
-            value: config.grokApiUrl || '',
-            description: 'Grok/OpenAI-compatible URL'
-          },
-          {
-            key: 'GROK_MODEL',
-            value: config.grokModel || DEFAULT_CONFIG.grokModel,
-            description: 'Default Grok model'
-          }
+        // Only non-secret fields here. Credentials have a separate write-only submission.
+        const fusion = getFusionPublicConfig(config);
+        const apiModelEntries = [
+          { key: 'API_MODEL_URL', value: validApiModelUrl(fusion.apiModelUrl) ? fusion.apiModelUrl : '' },
+          { key: 'API_MODEL', value: fusion.apiModel },
+          { key: 'API_MODEL_WEB_SEARCH', value: fusion.apiModelWebSearch },
+          { key: 'API_MODEL_FALLBACK_URL', value: fusion.apiModelFallbackUrl },
+          { key: 'API_MODEL_FALLBACK_MODEL', value: fusion.apiModelFallbackModel }
         ].filter((item) => item.value);
-        hfSync.results = await writeHfEntries(config, { token, entries: grokEntries });
+        hfSync.results = await writeHfEntries(config, { token, entries: apiModelEntries });
         hfSync.updatedKeys = hfSync.results.filter((item) => item.ok).map((item) => item.key);
         hfSync.ok = hfSync.results.every((item) => item.ok);
       }
@@ -3665,7 +3773,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
       searchEndpoint: Boolean(config.searchEndpoint),
       search2api: Boolean(config.searchShChatEndpoint),
       fusion: {
-        grok: Boolean(config.grokApiUrl || config.grokApiKey),
+        apimodel: Boolean(config.apiModelUrl || config.apiModelKey),
         tavily: Boolean(config.tavilyApiUrl || config.tavilyApiKey || config.tavilyMcpUrl || config.tavilyMcpToken),
         firecrawl: Boolean(config.firecrawlApiUrl || config.firecrawlApiKey),
         serper: Boolean(config.serperApiKey),
@@ -3824,7 +3932,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
   app.use('/api/admin/test', (req, res, next) => {
     const action = req.path.replace(/^\/|\/$/gu, '').toLowerCase();
     if (req.method !== 'POST' || !Object.hasOwn(adminTestProviders, action)) return next();
-    trackAdminTest(action, res);
+    trackAdminTest(normalizeServiceId(action), res);
     next();
   });
 
@@ -4085,42 +4193,43 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     res.json(result);
   }));
 
-  app.post('/api/admin/test/grok', auth.requireAdmin, asyncHandler(async (req, res) => {
-    const input = await adminGrokTestSchema.parseAsync(req.body ?? {});
+  app.post(['/api/admin/test/apimodel', '/api/admin/test/grok'], auth.requireAdmin, asyncHandler(async (req, res) => {
+    const input = await adminApiModelTestSchema.parseAsync(req.body ?? {});
     const startedAt = Date.now();
     try {
-      const result = await executeGrokWebSearch({
+      const result = await executeApiModelWebSearch({
         config,
         query: input.query,
         platform: input.platform,
         model: input.model,
         extraSources: input.extraSources ?? 0,
-        // Admin 连通性测试：短预算 + low reasoning，快速给结果，不吃满 ADMIN_TEST_TIMEOUT_MS。
+        webSearch: input.webSearch,
+        systemPrompt: input.webSearch ? DEFAULT_API_MODEL_WEB_SEARCH_PROMPT : undefined,
+        // Keep the admin test bounded even with native search enabled.
         timeoutMs: 45_000,
         idleTimeoutMs: 25_000,
         reasoningEffort: 'low'
       });
-      monitoring.record('grok', {
+      monitoring.record('apimodel', {
         ok: true,
-        message: 'Admin Grok 测试通过',
+        action: input.webSearch ? 'search' : 'call',
+        message: 'Admin API Model 测试通过',
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
-      defaultProviderHealth.clearCooldown('grok');
+      defaultProviderHealth.clearCooldown('apimodel');
       res.json({ ok: true, ...result });
     } catch (error) {
-      monitoring.record('grok', {
+      monitoring.record('apimodel', {
         ok: false,
+        action: input.webSearch ? 'search' : 'call',
         error,
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
       res.json({
         ok: false,
-        error: formatAdminTestError(
-          error,
-          error instanceof Error ? error.message : String(error)
-        )
+        error: { message: describeProviderFailure(error), status: error?.status }
       });
     }
   }));
@@ -4287,13 +4396,15 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     const startedAt = Date.now();
     try {
       const result = await executeSmartMap({ config, ...input, timeout: input.timeout ?? 30 });
+      const mapped = result.source === 'tavily';
       monitoring.record('tavily', {
-        ok: true,
-        message: 'Admin Tavily Map 测试通过',
+        ok: mapped,
+        message: mapped ? 'Admin Tavily Map 测试通过' : undefined,
+        error: mapped ? undefined : new Error(result.fallbackReason || 'Tavily map fallback'),
         responseTimeMs: Date.now() - startedAt,
         source: 'admin-test'
       });
-      defaultProviderHealth.clearCooldown('tavily');
+      if (mapped) defaultProviderHealth.clearCooldown('tavily');
       res.json({ ok: true, ...result });
     } catch (error) {
       monitoring.record('tavily', {
@@ -4318,7 +4429,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     res.json(info);
   }));
 
-  app.get('/api/admin/fusion/models', auth.requireAdmin, asyncHandler(async (_req, res) => {
+  app.get(['/api/admin/fusion/models', '/api/admin/apimodel/models', '/api/admin/grok/models'], auth.requireAdmin, asyncHandler(async (_req, res) => {
     trackAdminTest('fusion-models', res);
     try {
       const models = await fetchAvailableModels({ config, timeoutMs: ADMIN_TEST_TIMEOUT_MS });
@@ -4326,10 +4437,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
     } catch (error) {
       res.json({
         ok: false,
-        error: formatAdminTestError(
-          error,
-          error instanceof Error ? error.message : String(error)
-        )
+        error: { message: describeProviderFailure(error), status: error?.status }
       });
     }
   }));
@@ -4724,6 +4832,14 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
   });
   const streamableSessions = new Map();
   const sseSessions = new Map();
+  // Both MCP transports pass the original POST headers as requestInfo.headers.
+  // Only the auth middleware can mark that specific request as authenticated.
+  const mcpOperatorRequests = new WeakMap();
+  const requireMcpPost = (req, res, next) => auth.requireMcp(req, res, () => {
+    if (auth.mcpAuthEnabled) mcpOperatorRequests.set(req.headers, config.mcpAuthToken);
+    next();
+  });
+  const canSyncHf = (headers) => auth.mcpAuthEnabled && mcpOperatorRequests.get(headers) === config.mcpAuthToken;
 
   const registerMcpProfile = (server, _profile) => {
     createPrecisionTools(server, config, sourceCache, {
@@ -4731,7 +4847,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
       includeFusion: true,
       monitoring
     });
-    createFusionSearchTools(server, config, sourceCache, persistConfig);
+    createFusionSearchTools(server, config, sourceCache, persistConfig, canSyncHf);
     registerResources(server, config);
   };
 
@@ -4760,7 +4876,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
         },
         instructions:
           `This endpoint exposes the "${profile}" FusionSearch MCP profile. ` +
-          'Use /mcp as the primary unified FusionSearch MCP entry. It combines eight provider layers: LibreSearch, Search-2api, Grok/OpenAI-compatible, Tavily, Firecrawl, Perplexity, Serper, and Exa. ' +
+          'Use /mcp as the primary unified FusionSearch MCP entry. It combines eight provider layers: LibreSearch, Search-2api, API Model, Tavily, Firecrawl, Perplexity, Serper, and Exa. ' +
           'Preferred smart tools are "smart_research", "smart_fetch", and "fusion_status"; smart tools run the Fusion Orchestrator evidence pipeline with intent routing, evidence normalization, dedup/ranking, cross-checking, and synthesis. Provider tools are "web_search", "web_fetch", "web_map", "libre_search", "search2api_chat", and "fusion_research". Legacy fusionsearch_* and libresearch_* tools remain available for compatibility. ' +
           'POST initialize/call requests to / or /mcp (Streamable HTTP). If headers are inconvenient, /mcp/ApiKey=<token> is supported as a convenience shortcut. Legacy SSE clients connect to /sse (or /mcp/sse) and POST to /messages (or /mcp/messages) with the provided sessionId.'
       }
@@ -4846,7 +4962,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
   };
 
   [...streamableRoutes, ...tokenizedStreamableRoutes].forEach(({ path, profile }) => {
-    app.post(path, auth.requireMcp, streamablePostHandler(profile));
+    app.post(path, requireMcpPost, streamablePostHandler(profile));
   });
 
   const handleSessionRequest = async (req, res) => {
@@ -4982,7 +5098,7 @@ document.getElementById('all').addEventListener('click',function(){var lines=[].
   };
 
   [...sseMessagePaths, ...tokenizedSseMessagePaths].forEach((path) => {
-    app.post(path, auth.requireMcp, handleSseMessage);
+    app.post(path, requireMcpPost, handleSseMessage);
   });
 
   app.get('/api/search/stream', async (req, res) => {

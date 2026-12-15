@@ -21,7 +21,7 @@ import { getRecentMemoryLogs, logEvent, readLogEntries, subscribeLogs } from '..
 import { createProviderHealthStore, computeProviderFingerprint, defaultProviderHealth } from '../src/providerHealth.js';
 import { createApp } from '../src/app.js';
 
-const EXPECTED_ORDER = ['libresearch', 'search2api', 'grok', 'tavily', 'firecrawl', 'perplexity', 'serper', 'exa'];
+const EXPECTED_ORDER = ['libresearch', 'search2api', 'apimodel', 'tavily', 'firecrawl', 'perplexity', 'serper', 'exa'];
 const EXPECTED_ROLES = new Set(['search', 'ai_answer', 'fetch', 'synthesis']);
 
 // ---- 假的本地配置值（不是真实凭据；127.0.0.1:9 是不可达地址，且测试根本不会触发上游调用）----
@@ -166,7 +166,7 @@ test('Search-2api status clears cooldown only when models passes and omits probe
 
 test('monitor publishes safe diagnostics and ignores cancelled observations', () => {
   const monitor = createMonitoringState();
-  const serviceId = 'grok';
+  const serviceId = 'apimodel';
   const credential = 'fixture-monitor-token';
   const bodyMarker = 'fixture-monitor-body';
   const safe = monitor.record(serviceId, { ok: true, message: `ready Bearer ${credential}` });
@@ -541,10 +541,10 @@ test('getAllProviderProfiles() 含 8 源且字段完整', () => {
   // 契约示例形状：grok 是 synthesis，fields 映射齐。
   const grok = getProviderProfile('grok');
   assert.equal(grok.role, 'synthesis');
-  assert.equal(grok.typeZh, 'AI 汇总大脑');
-  assert.equal(grok.fields.urlKey, 'grokApiUrl');
-  assert.equal(grok.fields.modelKey, 'grokModel');
-  assert.deepEqual([...grok.fields.secretKeys], ['grokApiKey']);
+  assert.equal(grok.typeZh, 'AI 联网与汇总大脑');
+  assert.equal(grok.fields.urlKey, 'apiModelUrl');
+  assert.equal(grok.fields.modelKey, 'apiModel');
+  assert.deepEqual([...grok.fields.secretKeys], ['apiModelKey']);
 
   assert.equal(getProviderProfile('no-such-provider'), null);
 });
@@ -575,7 +575,7 @@ test('buildMonitoringSnapshot 正确附带 profile 与 cooldown（且保持旧�
     }
   }
 
-  const grok = snapshot.services.find((service) => service.id === 'grok');
+  const grok = snapshot.services.find((service) => service.id === 'apimodel');
   assert.ok(grok.profile, 'grok 应带 profile');
   assert.equal(grok.profile.role, 'synthesis');
   assert.equal(grok.profile.billed, false);
@@ -628,11 +628,11 @@ test('GET /api/admin/providers 返回 8 源统一结构', async () => {
   assert.equal(perplexity.configValues.url, 'https://perplexity.test:8443');
   assert.equal(perplexity.configValues.model, fakeConfig.perplexityModel);
 
-  const grok = body.providers.find((p) => p.id === 'grok');
+  const grok = body.providers.find((p) => p.id === 'apimodel');
   assert.equal(grok.configValues.url, fakeConfig.grokApiUrl);
   assert.equal(grok.configValues.model, fakeConfig.grokModel);
-  const grokKeyRow = grok.secrets.find((row) => row.id === 'grokApiKey');
-  assert.ok(grokKeyRow, 'grok secrets 应含 grokApiKey 行');
+  const grokKeyRow = grok.secrets.find((row) => row.id === 'apiModelKey');
+  assert.ok(grokKeyRow, 'apimodel secrets 应含 apiModelKey 行');
   assert.equal(grokKeyRow.configured, true);
   assert.ok(grokKeyRow.masked.length > 0, '已配置的密钥应给出脱敏预览');
 
@@ -653,27 +653,27 @@ test('POST /api/admin/providers/:id/reset-cooldown 成功清除冷却', async ()
 
   // 前置确认：统一视图里 grok 确实处于冷却中（同时验证指纹对齐）。
   const beforeBody = await (await fetch(`${baseUrl}/api/admin/providers`)).json();
-  const grokBefore = beforeBody.providers.find((p) => p.id === 'grok');
+  const grokBefore = beforeBody.providers.find((p) => p.id === 'apimodel');
   assert.equal(grokBefore.inCooldown, true, '注入硬失败后 grok 应处于冷却中');
 
   // 未知渠道 → 404，且不影响现有冷却。
   const badRes = await fetch(`${baseUrl}/api/admin/providers/no-such-provider/reset-cooldown`, { method: 'POST' });
   assert.equal(badRes.status, 404);
 
-  const res = await fetch(`${baseUrl}/api/admin/providers/grok/reset-cooldown`, { method: 'POST' });
+  const res = await fetch(`${baseUrl}/api/admin/providers/apimodel/reset-cooldown`, { method: 'POST' });
   assert.equal(res.status, 200);
   const body = await res.json();
   assert.equal(body.ok, true);
-  assert.equal(body.id, 'grok');
+  assert.equal(body.id, 'apimodel');
   assert.ok(body.cooldown && typeof body.cooldown === 'object');
   assert.equal(body.cooldown.inCooldown, false, 'reset 后返回的冷却状态应为已解除');
   assert.ok(body.provider, 'reset 应返回该渠道最新统一状态');
-  assert.equal(body.provider.id, 'grok');
+  assert.equal(body.provider.id, 'apimodel');
   assert.equal(body.provider.inCooldown, false);
 
   // 后置确认：再查统一视图，grok 冷却已消失。
   const afterBody = await (await fetch(`${baseUrl}/api/admin/providers`)).json();
-  const grokAfter = afterBody.providers.find((p) => p.id === 'grok');
+  const grokAfter = afterBody.providers.find((p) => p.id === 'apimodel');
   assert.equal(grokAfter.inCooldown, false);
   assert.equal(grokAfter.cooldown.inCooldown, false);
 });
@@ -691,5 +691,5 @@ test('/api/admin/keys/reveal 与 /api/admin/env-reveal 返回 Cache-Control: no-
 test('default Grok prompt distinguishes independent sources and preserves a custom override', async () => {
   const {DEFAULT_GROK_SYSTEM_PROMPT: prompt, resolveFusionConfig} = await import('../src/fusionClients.js');
   assert.match(prompt,/独立出处/);assert.match(prompt,/\[来源标题\]\(URL\)/);assert.doesNotMatch(prompt,/MUST ULTRA|Use the search tool/i);
-  assert.equal(resolveFusionConfig({grokSystemPrompt:'custom fixture'}).grokSystemPrompt,'custom fixture');
+  assert.equal(resolveFusionConfig({grokSystemPrompt:'custom fixture'}).apiModelSystemPrompt,'custom fixture');
 });
